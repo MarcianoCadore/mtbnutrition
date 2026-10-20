@@ -42,7 +42,8 @@ _SERIE_RES = (
 # e ela não pode ser lida como prescrição.
 _ZONA_RE = re.compile(r"\bz\s*([1-5])\b", re.IGNORECASE)
 
-_REC_PALAVRA = r"recupera\w*|recup\.?|soltura|descanso|entre\s+(?:cada|os|as)?\s*(?:blocos?|s[ée]ries?|tiros?)"
+_REC_PALAVRA = (r"recupera\w*|recup\.?|soltura|descanso|entre\s+(?:cada|os|as)?\s*(?:blocos?|s[ée]ries?|tiros?)"
+                r"|entre\s+(?:eles|elas)")
 # "5 min de recuperação Z1" (número antes) e "Recuperação 3.5 min Z1" (depois).
 _REC_RES = (
     re.compile(rf"({_NUM})\s*{_UNID}\b[^.\n]{{0,25}}?(?:{_REC_PALAVRA})", re.IGNORECASE),
@@ -50,7 +51,8 @@ _REC_RES = (
 )
 
 _AQUECIMENTO = r"aquecimento|aquecer|aquecendo"
-_VOLTA_CALMA = r"volta\s*[àa]\s*calma|volta-calma|desaquecimento|desaquecer|soltura\s+final"
+# "10 min finais em giro fácil" é como a IA costuma fechar a rodagem longa.
+_VOLTA_CALMA = r"volta\s*[àa]\s*calma|volta-calma|desaquecimento|desaquecer|soltura\s+final|finais"
 
 # Marcadores da legenda de alvos anexada pelo app: dali pra baixo é tabela de
 # bpm/watts, não prescrição.
@@ -174,4 +176,134 @@ def parse_prescricao(descricao: str | None) -> dict | None:
         "zona_aquecimento": zona_aquecimento,
         "volta_calma_s": volta_calma_s,
         "zona_volta_calma": zona_volta_calma,
+    }
+
+
+# ── Rodagem contínua com inserções ────────────────────────────────────────────
+#
+# Z2_LONGO e RECUPERACAO não têm série principal: o miolo é um bloco só. Mas a
+# descrição costuma pôr um trabalho curto dentro dele — "No meio da rodagem,
+# 3 × 5 min acima de 100 rpm com carga baixa (drill de giro)", "6 acelerações de
+# 10 s no fim". Sem ler isso o gráfico e o relógio mostravam 95 min de Z2 liso, e
+# o atleta não tinha como saber QUANDO fazer o que o texto pedia.
+
+_INSERCAO_RES = _SERIE_RES + (
+    re.compile(
+        rf"(?P<n>\d{{1,2}})\s*(?:acelera[çc][õo]es|arrancadas)\s*(?:de\s*)?(?P<dur>{_NUM})\s*{_UNID}\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Onde a inserção entra na rodagem. Sem marcador, vai pro meio.
+_POS_APOS = re.compile(rf"(?:ap[óo]s|depois\s+de)\s*({_NUM})\s*{_UNID}\b", re.IGNORECASE)
+_POS_MEIO = re.compile(r"\bmeio\b|\bmetade\b", re.IGNORECASE)
+_POS_FIM = re.compile(r"\bfim\b|\bfinal\b|\b[úu]ltim[oa]s?\b|antes\s+d[ao]\s+(?:volta|desaquec|soltura)",
+                      re.IGNORECASE)
+_POS_INICIO = re.compile(r"in[íi]cio|come[çc]o|(?:ap[óo]s|depois\s+d)o\s+aquecimento", re.IGNORECASE)
+
+# Rótulo curto (o que aparece no gráfico: "3× giro") pelo que o trecho descreve.
+# A zona só é presumida para esforço explosivo — giro e força sem zona escrita
+# seguem a zona da rodagem (é o que o texto pede: "antes de a FC sair de Z2").
+# Força vem antes de giro: "marcha pesada 60 rpm" também cita rpm.
+_ROTULOS = (
+    (re.compile(r"sprint", re.IGNORECASE), "sprint", 5),
+    (re.compile(r"acelera|arrancad", re.IGNORECASE), "aceleração", 5),
+    (re.compile(r"\btiros?\b", re.IGNORECASE), "tiro", 5),
+    (re.compile(r"for[çc]a|marcha\s+pesada|torque|cad[êe]ncia\s+baixa", re.IGNORECASE), "força", None),
+    (re.compile(r"giro|drill|rpm|cad[êe]ncia\s+alta|spin", re.IGNORECASE), "giro", None),
+)
+
+_NOTA_MAX = 80
+
+
+def _rotulo_insercao(trecho: str, zona: int | None) -> tuple[str, int | None]:
+    for padrao, rotulo, zona_padrao in _ROTULOS:
+        if padrao.search(trecho):
+            return rotulo, zona if zona is not None else zona_padrao
+    return (f"Z{zona}" if zona else "bloco"), zona
+
+
+def _nota_insercao(rotulo: str, resto: str) -> str:
+    """O que o atleta lê no step do relógio: a qualificação escrita logo depois
+    do "3 × 5 min", até a primeira vírgula ou até a recuperação. Quando ela não
+    diz o que é ("6 acelerações de 10 s em pé" → "em pé"), o rótulo vai na frente."""
+    trecho = re.split(rf"[,;—–]|\b{_NUM}\s*{_UNID}\b", resto, maxsplit=1)[0]
+    trecho = re.sub(r"\s+(?:com|e|de|em|a|entre)\s*$", "", trecho.strip(" .:-")).strip()
+    if trecho and _rotulo_insercao(trecho, None)[0] == rotulo:
+        nota = re.sub(r"^(?:de|em|a)\s+", "", trecho)
+    else:
+        nota = f"{rotulo} {trecho}".strip()
+    nota = nota[0].upper() + nota[1:]
+    return nota if len(nota) <= _NOTA_MAX else nota[:_NOTA_MAX - 1].rstrip() + "…"
+
+
+def _posicao(frase: str, antes_da_serie: str) -> tuple[str, int | None]:
+    m = _POS_APOS.search(antes_da_serie)
+    if m and not re.search(_AQUECIMENTO, m.group(0), re.IGNORECASE):
+        return "apos", _segundos(m.group(1), m.group("unid"))
+    for padrao, nome in ((_POS_MEIO, "meio"), (_POS_FIM, "fim"), (_POS_INICIO, "inicio")):
+        if padrao.search(frase):
+            return nome, None
+    return "meio", None
+
+
+def parse_continuo(descricao: str | None) -> dict | None:
+    """Pontas e inserções de um treino CONTÍNUO (rodagem Z2, recuperação).
+
+    Cada inserção traz séries, duração, zona (None = a da rodagem), recuperação
+    entre elas (None = quem chama decide), onde entra ("inicio"/"meio"/"fim"/
+    "apos" + `apos_s`), um rótulo curto e a nota que vai pro step do relógio.
+    None quando o texto não diz nada além de "rodagem em Z2".
+    """
+    if not descricao or not descricao.strip():
+        return None
+
+    texto = _FIM_DA_PRESCRICAO.split(descricao)[0]
+    frases = _frases(texto)
+
+    insercoes: list[dict] = []
+    for i, frase in enumerate(frases):
+        ocupado: list[tuple[int, int]] = []
+        for padrao in _INSERCAO_RES:
+            for m in padrao.finditer(frase):
+                if any(a < m.end() and m.start() < b for a, b in ocupado):
+                    continue
+                n = int(m.group("n"))
+                esforco_s = _segundos(m.group("dur"), m.group("unid"))
+                if not (_SERIES_MIN <= n <= _SERIES_MAX):
+                    continue
+                if not (_ESFORCO_MIN_S <= esforco_s <= _ESFORCO_MAX_S):
+                    continue
+                ocupado.append((m.start(), m.end()))
+
+                resto = frase[m.end():]
+                corte = re.search(_REC_PALAVRA, resto, re.IGNORECASE)
+                qualificacao = resto[:corte.start()] if corte else resto
+                # "6 acelerações de 10 s": a palavra que diz o que é está no match.
+                rotulo, zona = _rotulo_insercao(m.group(0) + qualificacao,
+                                                _primeira_zona(qualificacao))
+                recuperacao_s, zona_recuperacao = _recuperacao(frases, i, resto)
+                posicao, apos_s = _posicao(frase, frase[:m.start()])
+                insercoes.append({
+                    "series": n,
+                    "esforco_s": esforco_s,
+                    "zona_esforco": zona,
+                    "recuperacao_s": recuperacao_s,
+                    "zona_recuperacao": zona_recuperacao,
+                    "posicao": posicao,
+                    "apos_s": apos_s,
+                    "rotulo": rotulo,
+                    "nota": _nota_insercao(rotulo, qualificacao),
+                })
+
+    aquecimento_s, zona_aquecimento = _ponta(frases, _AQUECIMENTO)
+    volta_calma_s, zona_volta_calma = _ponta(frases, _VOLTA_CALMA)
+    if not insercoes and aquecimento_s is None and volta_calma_s is None:
+        return None
+    return {
+        "aquecimento_s": aquecimento_s,
+        "zona_aquecimento": zona_aquecimento,
+        "volta_calma_s": volta_calma_s,
+        "zona_volta_calma": zona_volta_calma,
+        "insercoes": insercoes,
     }

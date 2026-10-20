@@ -81,8 +81,11 @@ def _ramp_bounds(zona: int | None, min_w: int, max_w: int, subindo: bool) -> tup
     return (piso, alvo) if subindo else (alvo, piso)
 
 
-def _rotulo_base(fase: str, zona: int | None) -> str:
-    """Rótulo do bloco por fase (para 'interval' depende da zona)."""
+def _rotulo_base(fase: str, zona: int | None, insercao: str | None = None) -> str:
+    """Rótulo do bloco por fase (para 'interval' depende da zona). Drill/aceleração
+    dentro da rodagem leva o próprio nome — a zona é a mesma da rodagem."""
+    if insercao:
+        return insercao.capitalize()
     if fase == "interval":
         return _LABEL_ZONA_INTERVAL.get(zona or 0, f"Esforço Z{zona}" if zona else "Esforço")
     return _LABEL_FASE.get(fase, fase.capitalize())
@@ -121,7 +124,7 @@ def build_erg_xml(
     # ("Recuperação 1/2/3" quando há várias; "Aquecimento" sozinho fica sem número).
     ocorrencias: dict[str, int] = {}
     for seg in segmentos:
-        base = _rotulo_base(seg["fase"], seg["zona"])
+        base = _rotulo_base(seg["fase"], seg["zona"], seg.get("insercao"))
         ocorrencias[base] = ocorrencias.get(base, 0) + 1
 
     usados: dict[str, int] = {}
@@ -135,7 +138,7 @@ def build_erg_xml(
         mn = int(seg["min"] or 0)
         mx = int(seg["max"] or mn)
 
-        base = _rotulo_base(fase, zona)
+        base = _rotulo_base(fase, zona, seg.get("insercao"))
         if ocorrencias.get(base, 0) > 1:
             usados[base] = usados.get(base, 0) + 1
             step_nome = f"{base} {usados[base]}"
@@ -159,6 +162,8 @@ def build_erg_xml(
                 f'Duration="{dur}" Power="{power}"/>'
             )
             texto = f"Em {antecipacao_s}s: {step_nome} — {_fmt_dur(dur)} a {power} watts."
+            if seg.get("nota"):
+                texto += f" {seg['nota']}."
 
         # ── eventos DESACOPLADOS deste step ─────────────────────────────────────
         # Mensagem de antecipação (N s antes do início do bloco).

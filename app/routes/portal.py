@@ -258,6 +258,11 @@ HTML = """<!DOCTYPE html>
     .tc-axis { display: flex; justify-content: space-between; font-size: .68rem; color: var(--muted); font-weight: 600; margin-top: 5px; }
     .tc-legend { display: flex; align-items: center; gap: 5px; margin-top: 9px; font-size: .68rem; color: var(--muted); }
     .tc-legend .tc-sw { width: 20px; height: 8px; border-radius: 2px; display: inline-block; }
+    .tc-bars.tem-marca { margin-top: 18px; }
+    .tc-marca { position: absolute; bottom: calc(100% + 3px); left: 0; font-size: .64rem; font-weight: 700; color: var(--text); white-space: nowrap; pointer-events: none; }
+    .tc-marca.dir { left: auto; right: 0; }
+    .tc-tip.nota { white-space: normal; width: 210px; }
+    .tc-legend .tc-sep { margin-left: 10px; }
     .tc-loading, .tc-empty { font-size: .78rem; color: var(--muted); padding: 10px 0; text-align: center; }
 
     .gen-modal-treino { background: #f7f9fc; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
@@ -700,6 +705,11 @@ const ESPEC_TREINO = {
 // Gráfico de estrutura do treino (estilo TrainingPeaks): rampa sequencial de uma
 // só cor (leve → intenso) por zona 1-5, validada p/ contraste e distinção CVD.
 const TC_ZONA_CORES = ['#8fe0d0', '#5fc3b0', '#37ab97', '#1f8e7d', '#0f7365'];
+// Inserção dentro da rodagem (drill de giro, acelerações): outra matiz, porque um
+// drill de giro tem a MESMA zona da rodagem e sumiria no desenho. A altura segue
+// a zona. Violeta validada contra a rampa acima (ΔE CVD 16, normal 21, claro e
+// escuro); o rótulo "3× giro" em cima garante que não é só a cor que identifica.
+const TC_INSERCAO_COR = '#9085e9';
 const TC_FASE_LABEL = {warmup: 'Aquecimento', interval: 'Intervalo', recovery: 'Recuperação', cooldown: 'Volta à calma', rest: 'Descanso'};
 
 function _tcFormatDur(s) {
@@ -713,24 +723,49 @@ function renderGraficoTreino(containerId, dados) {
   const segs = (dados && dados.segments) || [];
   if (!segs.length) { el.innerHTML = '<div class="tc-empty">Sem estrutura detalhada para este treino.</div>'; return; }
 
-  const barsHtml = segs.map(s => {
+  // Quantas repetições tem cada inserção, para o rótulo "3× giro" em cima da
+  // primeira barra dela (as recuperações entre as séries não quebram a contagem).
+  const total = segs.reduce((a, s) => a + (s.duracao_s || 0), 0) || 1;
+  const marcas = {};
+  let atual = null;
+  segs.forEach((s, i) => {
+    if (s.insercao) {
+      if (!atual || atual.rotulo !== s.insercao) { atual = {rotulo: s.insercao, n: 0}; marcas[i] = atual; }
+      atual.n += 1;
+    } else if (s.fase !== 'recovery') {
+      atual = null;
+    }
+  });
+
+  let inicio = 0;
+  const barsHtml = segs.map((s, i) => {
     const zona = Math.min(Math.max(s.zona || 1, 1), 5);
-    const cor = TC_ZONA_CORES[zona - 1];
+    const cor = s.insercao ? TC_INSERCAO_COR : TC_ZONA_CORES[zona - 1];
     const alturaPct = 24 + (zona - 1) * 19;
-    const faseLabel = TC_FASE_LABEL[s.fase] || s.fase;
+    const faseLabel = s.insercao ? s.insercao.charAt(0).toUpperCase() + s.insercao.slice(1)
+                                 : (TC_FASE_LABEL[s.fase] || s.fase);
     const faixa = (s.min != null && s.max != null) ? `${s.min}–${s.max} ${s.unidade}` : `Zona ${zona}`;
+    const nota = s.nota ? `<br>${s.nota.replace(/</g, '&lt;')}` : '';
+    const m = marcas[i];
+    // Perto da borda direita o rótulo cresce para a esquerda, senão vaza do card.
+    const marca = m ? `<span class="tc-marca${inicio / total > 0.7 ? ' dir' : ''}">${m.n > 1 ? m.n + '× ' : ''}${m.rotulo}</span>` : '';
+    inicio += s.duracao_s || 0;
     return `<div class="tc-bar" style="height:${alturaPct}%;flex:${s.duracao_s} 0 0;background:${cor}" tabindex="0">`
-         + `<div class="tc-tip"><b>${faseLabel}</b> · ${_tcFormatDur(s.duracao_s)}<br>${faixa}</div>`
+         + marca
+         + `<div class="tc-tip${s.nota ? ' nota' : ''}"><b>${faseLabel}</b> · ${_tcFormatDur(s.duracao_s)}${nota}<br>${faixa}</div>`
          + `</div>`;
   }).join('');
 
+  const temInsercao = Object.keys(marcas).length > 0;
+  const rotulosInsercao = [...new Set(Object.values(marcas).map(m => m.rotulo))].join(' / ');
   el.innerHTML = `
-    <div class="tc-bars">${barsHtml}</div>
+    <div class="tc-bars${temInsercao ? ' tem-marca' : ''}">${barsHtml}</div>
     <div class="tc-axis"><span>0:00</span><span>${_tcFormatDur(dados.total_s || 0)}</span></div>
     <div class="tc-legend">
       <span>Leve</span>
       ${TC_ZONA_CORES.map(c => `<span class="tc-sw" style="background:${c}"></span>`).join('')}
       <span>Intenso</span>
+      ${temInsercao ? `<span class="tc-sw tc-sep" style="background:${TC_INSERCAO_COR}"></span><span>${rotulosInsercao}</span>` : ''}
     </div>`;
 }
 

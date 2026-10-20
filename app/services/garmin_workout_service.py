@@ -11,7 +11,7 @@ import asyncio
 import logging
 from datetime import datetime
 
-from app.services.prescricao_service import parse_prescricao
+from app.services.prescricao_service import parse_continuo, parse_prescricao
 from garminconnect.workout import (
     CyclingWorkout,
     WorkoutSegment,
@@ -216,17 +216,98 @@ def _total_s(duracao_min: int | None) -> int:
 
 
 def _continuo(duracao_min: int | None, *, zona_miolo: int, zona_pontas: int,
-              aquecimento_s: int, volta_calma_s: int) -> tuple[list, int]:
-    """Aquecimento + bloco único + volta à calma. O bloco absorve a duração pedida."""
+              aquecimento_s: int, volta_calma_s: int,
+              zona_aquecimento: int | None = None,
+              zona_volta_calma: int | None = None,
+              insercoes: list | None = None) -> tuple[list, int]:
+    """Aquecimento + rodagem + volta à calma. A rodagem absorve a duração pedida.
+
+    `insercoes` (de parse_continuo) são os trabalhos curtos que o texto põe
+    dentro da rodagem ("3 × 5 min de giro no meio"): viram steps próprios no
+    ponto descrito, para o relógio avisar quando começar e parar cada um.
+    """
     total = _total_s(duracao_min)
     aq, vc = _encolher_pontas(total, aquecimento_s, volta_calma_s, _MIN_BLOCO_S)
     miolo = max(_MIN_BLOCO_S, total - aq - vc)
-    steps = [
-        create_warmup_step(aq, step_order=1, target_type=_hz(zona_pontas)),
-        create_interval_step(miolo, step_order=2, target_type=_hz(zona_miolo)),
-        create_cooldown_step(vc, step_order=3, target_type=_hz(zona_pontas)),
-    ]
+    steps = [create_warmup_step(aq, step_order=1,
+                                target_type=_hz(zona_aquecimento or zona_pontas))]
+    steps += (_rodagem_com_insercoes(miolo, zona_miolo, insercoes or [])
+              or [create_interval_step(miolo, step_order=1, target_type=_hz(zona_miolo))])
+    steps.append(create_cooldown_step(vc, step_order=1,
+                                      target_type=_hz(zona_volta_calma or zona_pontas)))
+    for ordem, step in enumerate(steps, start=1):
+        step.stepOrder = ordem
     return steps, aq + miolo + vc
+
+
+# Inserção é detalhe da rodagem: se o esforço somado passa disto, o texto está
+# descrevendo outro tipo de treino (3×15 min Z3 num dia marcado Z2), e o desenho
+# fica no contínuo em vez de virar um intervalado que o tipo não é.
+_INSERCAO_MAX_FRACAO = 1 / 3
+# Recuperação que o texto não disse: o mesmo tempo do esforço, nunca menos de
+# 2 min — é rodagem normal até a próxima, não descanso.
+_INSERCAO_RECUP_MIN_S = 120
+
+
+def _rodagem_com_insercoes(miolo_s: int, zona: int, insercoes: list) -> list | None:
+    """Steps da rodagem com as inserções nos pontos descritos, ou None se não há
+    inserção que caiba. A soma é sempre `miolo_s`."""
+    if not insercoes:
+        return None
+    if sum(i["series"] * i["esforco_s"] for i in insercoes) > miolo_s * _INSERCAO_MAX_FRACAO:
+        return None
+
+    blocos = []
+    for ins in insercoes:
+        rec = ins["recuperacao_s"] or max(ins["esforco_s"], _INSERCAO_RECUP_MIN_S)
+        # Cada série leva a recuperação depois dela; a da última é rodagem também.
+        blocos.append((ins, rec, ins["series"] * (ins["esforco_s"] + rec)))
+    if sum(b[2] for b in blocos) > miolo_s:
+        return None
+
+    # Início desejado de cada bloco no miolo; depois ninguém sobrepõe ninguém e
+    # nada passa do fim da rodagem.
+    inicios = []
+    for ins, rec, dur in blocos:
+        visivel = dur - rec
+        if ins["posicao"] == "apos" and ins.get("apos_s") is not None:
+            ini = ins["apos_s"]
+        elif ins["posicao"] == "inicio":
+            ini = _MIN_BLOCO_S
+        elif ins["posicao"] == "fim":
+            ini = miolo_s - dur
+        else:
+            ini = round((miolo_s - visivel) / 2 / 60) * 60
+        inicios.append(max(0, min(ini, miolo_s - dur)))
+    ordem = sorted(range(len(blocos)), key=lambda k: inicios[k])
+    blocos = [blocos[k] for k in ordem]
+    inicios = [inicios[k] for k in ordem]
+    for k in range(1, len(blocos)):
+        inicios[k] = max(inicios[k], inicios[k - 1] + blocos[k - 1][2])
+    for k in range(len(blocos) - 1, -1, -1):
+        limite = inicios[k + 1] if k + 1 < len(blocos) else miolo_s
+        inicios[k] = min(inicios[k], limite - blocos[k][2])
+
+    steps: list = []
+    cursor = 0
+    for (ins, rec, dur), ini in zip(blocos, inicios):
+        if ini > cursor:
+            steps.append(create_interval_step(ini - cursor, step_order=1, target_type=_hz(zona)))
+        esforco = create_interval_step(ins["esforco_s"], step_order=1,
+                                       target_type=_hz(ins["zona_esforco"] or zona))
+        # Nota do step: o relógio mostra o que fazer ("Acima de 100 rpm com carga
+        # baixa") — o alvo de FC sozinho não diz que aquilo é um drill.
+        esforco.description = ins["nota"]
+        pausa = create_recovery_step(rec, step_order=2,
+                                     target_type=_hz(ins["zona_recuperacao"] or zona))
+        if ins["series"] > 1:
+            steps.append(create_repeat_group(ins["series"], [esforco, pausa], step_order=1))
+        else:
+            steps += [esforco, pausa]
+        cursor = ini + dur
+    if cursor < miolo_s:
+        steps.append(create_interval_step(miolo_s - cursor, step_order=1, target_type=_hz(zona)))
+    return steps
 
 
 def _intervalado(duracao_min: int | None, *, intervalo_s: int, recuperacao_s: int,
@@ -280,16 +361,22 @@ def _intervalado(duracao_min: int | None, *, intervalo_s: int, recuperacao_s: in
 
 # ── builders por TipoTreino ───────────────────────────────────────────────────
 
+# Moldes dos tipos contínuos. A descrição do dia pode trocar as pontas e pôr
+# inserções na rodagem (ver _params_continuo).
+_MOLDES_CONTINUO = {
+    "RECUPERACAO": dict(zona_miolo=1, zona_pontas=1, aquecimento_s=600, volta_calma_s=600),
+    "Z2_LONGO":    dict(zona_miolo=2, zona_pontas=1, aquecimento_s=900, volta_calma_s=900),
+}
+
+
 def _recuperacao(duracao_min: int = 55) -> tuple[list, int]:
     """Z1 contínuo — recuperação ativa."""
-    return _continuo(duracao_min, zona_miolo=1, zona_pontas=1,
-                     aquecimento_s=600, volta_calma_s=600)
+    return _continuo(duracao_min, **_MOLDES_CONTINUO["RECUPERACAO"])
 
 
 def _z2_longo(duracao_min: int = 120) -> tuple[list, int]:
     """Z2 sustentado — base aeróbica."""
-    return _continuo(duracao_min, zona_miolo=2, zona_pontas=1,
-                     aquecimento_s=900, volta_calma_s=900)
+    return _continuo(duracao_min, **_MOLDES_CONTINUO["Z2_LONGO"])
 
 
 # Moldes dos tipos intervalados. Valem quando a descrição do dia NÃO diz a série
@@ -433,12 +520,33 @@ def _params_da_prescricao(tipo: str, descricao: str | None) -> dict | None:
     return params
 
 
+def _params_continuo(tipo: str, descricao: str | None) -> dict | None:
+    """Parâmetros de `_continuo` com as pontas e as inserções da DESCRIÇÃO do dia
+    ("15 min de aquecimento", "No meio da rodagem, 3 × 5 min de giro"). None
+    quando o tipo não é contínuo ou o texto não diz nada disso."""
+    molde = _MOLDES_CONTINUO.get(tipo)
+    if not molde or not descricao:
+        return None
+    lido = parse_continuo(descricao)
+    if not lido:
+        return None
+    params = dict(molde)
+    for campo in ("aquecimento_s", "volta_calma_s", "zona_aquecimento", "zona_volta_calma"):
+        if lido.get(campo) is not None:
+            params[campo] = lido[campo]
+    params["insercoes"] = lido["insercoes"]
+    return params
+
+
 def _estrutura(tipo: str, duracao_min: int, descricao: str | None = None) -> tuple[list, int] | None:
     """(steps, total_s) do treino: a série descrita para o dia quando o texto a
     traz, senão o molde do tipo. None se o tipo não tem estrutura."""
     params = _params_da_prescricao(tipo, descricao)
     if params:
         return _intervalado(duracao_min, **params)
+    params = _params_continuo(tipo, descricao)
+    if params:
+        return _continuo(duracao_min, **params)
     builder = _BUILDERS.get(tipo)
     return builder(duracao_min) if builder else None
 
@@ -516,6 +624,11 @@ def preview_estrutura(
                 return rng["min"], rng["max"], "bpm"
         return None, None, None
 
+    # Rótulo curto de cada inserção ("giro", "sprint") pela nota que ela deixou
+    # no step — é o que o gráfico escreve em cima do trecho ("3× giro").
+    lido = parse_continuo(descricao) if tipo in _MOLDES_CONTINUO else None
+    rotulos = {i["nota"]: i["rotulo"] for i in (lido or {}).get("insercoes", [])}
+
     segmentos: list[dict] = []
 
     def _walk(lst: list) -> None:
@@ -530,14 +643,19 @@ def preview_estrutura(
             zona = (getattr(step, "targetType", None) or {}).get("targetValue")
             duracao_s = int(getattr(step, "endConditionValue", 0) or 0)
             mn, mx, unidade = _faixa(zona) if zona else (None, None, None)
-            segmentos.append({
+            seg = {
                 "fase": fase,
                 "zona": zona,
                 "duracao_s": duracao_s,
                 "min": mn,
                 "max": mx,
                 "unidade": unidade,
-            })
+            }
+            nota = getattr(step, "description", None)
+            if nota:
+                seg["nota"] = nota
+                seg["insercao"] = rotulos.get(nota, "destaque")
+            segmentos.append(seg)
 
     _walk(steps)
     return {"segments": segmentos, "total_s": total_s}

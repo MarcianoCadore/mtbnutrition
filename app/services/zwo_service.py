@@ -38,7 +38,10 @@ _LABEL_FASE = {"warmup": "Aquecimento", "cooldown": "Volta à calma", "recovery"
 _LABEL_ZONA = {1: "Leve Z1", 2: "Ritmo Z2", 3: "Bloco Z3", 4: "Limiar Z4", 5: "Esforço Z5"}
 
 
-def _rotulo(fase: str, zona: int | None) -> str:
+def _rotulo(fase: str, zona: int | None, insercao: str | None = None) -> str:
+    if insercao:
+        # Drill/aceleração dentro da rodagem: o nome diz o que fazer, não a zona.
+        return insercao.capitalize()
     if fase == "interval":
         return _LABEL_ZONA.get(zona or 0, f"Esforço Z{zona}" if zona else "Esforço")
     return _LABEL_FASE.get(fase, fase.capitalize())
@@ -102,14 +105,20 @@ def build_zwo_xml(
         # ── eventos de texto do bloco ───────────────────────────────────────────
         eventos: list[str] = []
         # Início: anuncia o esforço quando é intenso (o atleta vê "VAI!").
-        if fase == "interval" and (zona or 0) >= 4:
+        if seg.get("nota"):
+            # Drill dentro da rodagem: a zona é a mesma do resto, então é a nota
+            # ("Acima de 100 rpm com carga baixa") que diz o que mudar.
+            eventos.append(
+                f'      <textevent timeoffset="1" message={quoteattr(seg["nota"])}/>'
+            )
+        elif fase == "interval" and (zona or 0) >= 4:
             eventos.append(
                 f'      <textevent timeoffset="1" message={quoteattr(_rotulo(fase, zona) + "!")}/>'
             )
         # Antecipação: no fim deste bloco, anuncia o próximo.
         if i + 1 < total:
             prox = segmentos[i + 1]
-            rot = _rotulo(prox["fase"], prox["zona"])
+            rot = _rotulo(prox["fase"], prox["zona"], prox.get("insercao"))
             pdur = int(prox["duracao_s"] or 0)
             if prox["fase"] in ("warmup", "cooldown"):
                 msg = f"Em {antecipacao_s}s: {rot} ({_fmt_dur(pdur)})."
