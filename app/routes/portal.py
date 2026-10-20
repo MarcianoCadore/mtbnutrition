@@ -745,7 +745,8 @@ function renderGraficoTreino(containerId, dados) {
     const faseLabel = s.insercao ? s.insercao.charAt(0).toUpperCase() + s.insercao.slice(1)
                                  : (TC_FASE_LABEL[s.fase] || s.fase);
     const faixa = (s.min != null && s.max != null) ? `${s.min}–${s.max} ${s.unidade}` : `Zona ${zona}`;
-    const nota = s.nota ? `<br>${s.nota.replace(/</g, '&lt;')}` : '';
+    const nota = (s.nota ? `<br>${s.nota.replace(/</g, '&lt;')}` : '')
+               + (s.cadencia ? `<br>🦵 ${s.cadencia}` : '');
     const m = marcas[i];
     // Perto da borda direita o rótulo cresce para a esquerda, senão vaza do card.
     const marca = m ? `<span class="tc-marca${inicio / total > 0.7 ? ' dir' : ''}">${m.n > 1 ? m.n + '× ' : ''}${m.rotulo}</span>` : '';

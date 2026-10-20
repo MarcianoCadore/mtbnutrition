@@ -52,6 +52,32 @@ def _hz(zone: int) -> dict:
     }
 
 
+def _cad(faixa: tuple[int, int]) -> tuple[dict, float, float]:
+    """Alvo de cadência (rpm) — o Edge mostra o mostrador e avisa fora da faixa."""
+    return ({"workoutTargetTypeId": TargetType.CADENCE,
+             "workoutTargetTypeKey": "cadence",
+             "displayOrder": 3},
+            float(faixa[0]), float(faixa[1]))
+
+
+def _marcar_cadencia(step, faixa: tuple[int, int] | None) -> None:
+    """Põe a cadência prescrita no step. Vai como secundário aqui; _aplicar_alvos
+    a promove a alvo principal quando há faixa de FC/watts para ficar de apoio."""
+    if not faixa:
+        return
+    tipo, v1, v2 = _cad(faixa)
+    step.secondaryTargetType = {**tipo, "displayOrder": 4}
+    step.secondaryTargetValueOne = v1
+    step.secondaryTargetValueTwo = v2
+
+
+def _cadencia_do_step(step) -> tuple[dict, float, float] | None:
+    tt = getattr(step, "secondaryTargetType", None) or {}
+    if tt.get("workoutTargetTypeId") != TargetType.CADENCE:
+        return None
+    return _cad((step.secondaryTargetValueOne, step.secondaryTargetValueTwo))
+
+
 def _pw(zona_fc: int) -> int:
     """Mapeia zona de FC (1-5) para zona de potência Coggan equivalente (1-7)."""
     return {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}.get(zona_fc, zona_fc)
@@ -125,12 +151,19 @@ def _aplicar_alvos(steps: list, *, zonas_bpm: dict | None = None,
         zona = tt.get("targetValue")
         if not zona:
             continue
+        cadencia = _cadencia_do_step(step)
 
         fc = _alvo_fc(zonas_bpm.get(zona) if zonas_bpm else None, zona)
         watts = _alvo_watts(zonas_watts.get(_pw(zona)) if zonas_watts else None)
 
         # sem FTP configurado não há alvo de watts: cai para FC seja qual for a preferência
         ordem = [watts, fc] if (primario == "watts" and watts) else [fc, watts]
+        if cadencia:
+            # Drill de cadência: o que o atleta tem de mudar é o giro, então é a
+            # cadência que alerta; a FC/watts do atleta fica do lado como teto.
+            # Sem faixa numérica (zona do aparelho) não dá secundário — aí a
+            # cadência é que fica de secundária.
+            ordem = [cadencia, ordem[0]] if ordem[0][1] is not None else [ordem[0], cadencia]
         (step.targetType, step.targetValueOne, step.targetValueTwo) = ordem[0]
 
         for campo in _CAMPOS_SECUNDARIOS:
@@ -231,7 +264,7 @@ def _continuo(duracao_min: int | None, *, zona_miolo: int, zona_pontas: int,
     miolo = max(_MIN_BLOCO_S, total - aq - vc)
     steps = [create_warmup_step(aq, step_order=1,
                                 target_type=_hz(zona_aquecimento or zona_pontas))]
-    steps += (_rodagem_com_insercoes(miolo, zona_miolo, insercoes or [])
+    steps += (_rodagem_com_insercoes(miolo, zona_miolo, insercoes or [], aquecimento_s=aq)
               or [create_interval_step(miolo, step_order=1, target_type=_hz(zona_miolo))])
     steps.append(create_cooldown_step(vc, step_order=1,
                                       target_type=_hz(zona_volta_calma or zona_pontas)))
@@ -249,9 +282,14 @@ _INSERCAO_MAX_FRACAO = 1 / 3
 _INSERCAO_RECUP_MIN_S = 120
 
 
-def _rodagem_com_insercoes(miolo_s: int, zona: int, insercoes: list) -> list | None:
+def _rodagem_com_insercoes(miolo_s: int, zona: int, insercoes: list, *,
+                           aquecimento_s: int = 0) -> list | None:
     """Steps da rodagem com as inserções nos pontos descritos, ou None se não há
-    inserção que caiba. A soma é sempre `miolo_s`."""
+    inserção que caiba. A soma é sempre `miolo_s`.
+
+    `inicio_s` das inserções conta do começo da SESSÃO ("20 min de aquecimento.
+    45 min de Z2. Depois, …"); `aquecimento_s` converte para o tempo da rodagem.
+    """
     if not insercoes:
         return None
     if sum(i["series"] * i["esforco_s"] for i in insercoes) > miolo_s * _INSERCAO_MAX_FRACAO:
@@ -260,51 +298,71 @@ def _rodagem_com_insercoes(miolo_s: int, zona: int, insercoes: list) -> list | N
     blocos = []
     for ins in insercoes:
         rec = ins["recuperacao_s"] or max(ins["esforco_s"], _INSERCAO_RECUP_MIN_S)
-        # Cada série leva a recuperação depois dela; a da última é rodagem também.
-        blocos.append((ins, rec, ins["series"] * (ins["esforco_s"] + rec)))
-    if sum(b[2] for b in blocos) > miolo_s:
+        n = ins["series"]
+        # O que o atleta vê: esforços e as pausas ENTRE eles. A pausa depois do
+        # último é rodagem — encurta se o que vem depois começar antes.
+        visivel = n * ins["esforco_s"] + (n - 1) * rec
+        blocos.append({"ins": ins, "rec": rec, "visivel": visivel, "cheio": visivel + rec})
+    if sum(b["visivel"] for b in blocos) > miolo_s:
         return None
 
-    # Início desejado de cada bloco no miolo; depois ninguém sobrepõe ninguém e
-    # nada passa do fim da rodagem.
-    inicios = []
-    for ins, rec, dur in blocos:
-        visivel = dur - rec
-        if ins["posicao"] == "apos" and ins.get("apos_s") is not None:
-            ini = ins["apos_s"]
+    # Início desejado de cada bloco, no tempo da rodagem, na ordem do texto.
+    for k, b in enumerate(blocos):
+        ins = b["ins"]
+        if ins["posicao"] in ("apos", "sequencia") and ins.get("inicio_s") is not None:
+            ini = ins["inicio_s"] - aquecimento_s
+        elif ins["posicao"] == "seguinte" and k:
+            ini = blocos[k - 1]["ini"] + blocos[k - 1]["cheio"]
         elif ins["posicao"] == "inicio":
             ini = _MIN_BLOCO_S
         elif ins["posicao"] == "fim":
-            ini = miolo_s - dur
+            ini = miolo_s - b["cheio"]
         else:
-            ini = round((miolo_s - visivel) / 2 / 60) * 60
-        inicios.append(max(0, min(ini, miolo_s - dur)))
-    ordem = sorted(range(len(blocos)), key=lambda k: inicios[k])
-    blocos = [blocos[k] for k in ordem]
-    inicios = [inicios[k] for k in ordem]
+            ini = round((miolo_s - b["visivel"]) / 2 / 60) * 60
+        b["ini"] = max(0, min(ini, miolo_s - b["visivel"]))
+
+    # Ninguém sobrepõe ninguém e nada passa do fim da rodagem.
+    blocos.sort(key=lambda b: b["ini"])
     for k in range(1, len(blocos)):
-        inicios[k] = max(inicios[k], inicios[k - 1] + blocos[k - 1][2])
+        blocos[k]["ini"] = max(blocos[k]["ini"], blocos[k - 1]["ini"] + blocos[k - 1]["cheio"])
     for k in range(len(blocos) - 1, -1, -1):
-        limite = inicios[k + 1] if k + 1 < len(blocos) else miolo_s
-        inicios[k] = min(inicios[k], limite - blocos[k][2])
+        limite = blocos[k + 1]["ini"] - blocos[k]["rec"] if k + 1 < len(blocos) else miolo_s
+        blocos[k]["ini"] = max(0, min(blocos[k]["ini"], limite - blocos[k]["visivel"]))
 
     steps: list = []
     cursor = 0
-    for (ins, rec, dur), ini in zip(blocos, inicios):
-        if ini > cursor:
-            steps.append(create_interval_step(ini - cursor, step_order=1, target_type=_hz(zona)))
-        esforco = create_interval_step(ins["esforco_s"], step_order=1,
-                                       target_type=_hz(ins["zona_esforco"] or zona))
-        # Nota do step: o relógio mostra o que fazer ("Acima de 100 rpm com carga
-        # baixa") — o alvo de FC sozinho não diz que aquilo é um drill.
-        esforco.description = ins["nota"]
-        pausa = create_recovery_step(rec, step_order=2,
-                                     target_type=_hz(ins["zona_recuperacao"] or zona))
-        if ins["series"] > 1:
-            steps.append(create_repeat_group(ins["series"], [esforco, pausa], step_order=1))
-        else:
-            steps += [esforco, pausa]
-        cursor = ini + dur
+    for k, b in enumerate(blocos):
+        ins, rec = b["ins"], b["rec"]
+        if b["ini"] > cursor:
+            steps.append(create_interval_step(b["ini"] - cursor, step_order=1, target_type=_hz(zona)))
+        proximo = blocos[k + 1]["ini"] if k + 1 < len(blocos) else miolo_s
+        pausa_final = max(0, min(rec, proximo - b["ini"] - b["visivel"]))
+
+        def _esforco():
+            step = create_interval_step(ins["esforco_s"], step_order=1,
+                                        target_type=_hz(ins["zona_esforco"] or zona))
+            # Nota do step: o relógio mostra o que fazer ("Acima de 100 rpm com
+            # carga baixa") — o alvo de FC sozinho não diz que aquilo é um drill.
+            step.description = ins["nota"]
+            _marcar_cadencia(step, ins.get("cadencia"))
+            return step
+
+        def _pausa(segundos):
+            return create_recovery_step(segundos, step_order=2,
+                                        target_type=_hz(ins["zona_recuperacao"] or zona))
+
+        # Repetições inteiras num grupo (o Edge conta "2/3"); se a pausa depois
+        # da última não cabe inteira, a última sai do grupo com a pausa que der.
+        inteiras = ins["series"] if pausa_final == rec else ins["series"] - 1
+        if inteiras > 1:
+            steps.append(create_repeat_group(inteiras, [_esforco(), _pausa(rec)], step_order=1))
+        elif inteiras == 1:
+            steps += [_esforco(), _pausa(rec)]
+        if inteiras < ins["series"]:
+            steps.append(_esforco())
+            if pausa_final:
+                steps.append(_pausa(pausa_final))
+        cursor = b["ini"] + b["visivel"] + pausa_final
     if cursor < miolo_s:
         steps.append(create_interval_step(miolo_s - cursor, step_order=1, target_type=_hz(zona)))
     return steps
@@ -315,7 +373,8 @@ def _intervalado(duracao_min: int | None, *, intervalo_s: int, recuperacao_s: in
                  aquecimento_s: int, volta_calma_s: int,
                  series_max: int,
                  zona_aquecimento: int | None = None,
-                 zona_volta_calma: int | None = None) -> tuple[list, int]:
+                 zona_volta_calma: int | None = None,
+                 cadencia: tuple[int, int] | None = None) -> tuple[list, int]:
     """Aquecimento + N séries + (rodagem Z2) + volta à calma.
 
     A duração pedida é preenchida somando séries — o bloco (esforço + recuperação)
@@ -348,6 +407,8 @@ def _intervalado(duracao_min: int | None, *, intervalo_s: int, recuperacao_s: in
         create_interval_step(intervalo_s, step_order=1, target_type=_hz(zona_intervalo)),
         create_recovery_step(recuperacao_s, step_order=2, target_type=_hz(zona_recuperacao)),
     ]
+    # "6×8 min cadência 50-58 rpm": o relógio cobra o giro do bloco.
+    _marcar_cadencia(inner[0], cadencia)
     steps = [
         create_warmup_step(aq, step_order=1, target_type=_hz(zona_aquecimento or zona_pontas)),
         create_repeat_group(series, inner, step_order=2),
@@ -514,6 +575,7 @@ def _params_da_prescricao(tipo: str, descricao: str | None) -> dict | None:
         ("volta_calma_s",    "volta_calma_s"),
         ("zona_aquecimento", "zona_aquecimento"),
         ("zona_volta_calma", "zona_volta_calma"),
+        ("cadencia",         "cadencia"),
     ):
         if lido.get(no_texto) is not None:
             params[no_molde] = lido[no_texto]
@@ -535,6 +597,10 @@ def _params_continuo(tipo: str, descricao: str | None) -> dict | None:
         if lido.get(campo) is not None:
             params[campo] = lido[campo]
     params["insercoes"] = lido["insercoes"]
+    if lido["insercoes"] and lido.get("volta_calma_s") is None:
+        # O texto narra a sessão e não fala em volta à calma ("Complete os 40 min
+        # em Z2 e encerre"): os 15 min de Z1 do molde contradiriam o que ele diz.
+        params["volta_calma_s"] = _MIN_VOLTA_CALMA_S
     return params
 
 
@@ -651,6 +717,9 @@ def preview_estrutura(
                 "max": mx,
                 "unidade": unidade,
             }
+            cadencia = _cadencia_do_step(step)
+            if cadencia:
+                seg["cadencia"] = f"{int(cadencia[1])}–{int(cadencia[2])} rpm"
             nota = getattr(step, "description", None)
             if nota:
                 seg["nota"] = nota

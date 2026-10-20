@@ -25,17 +25,30 @@ _SEG = r"s(?:eg(?:\.|undos?)?)?"
 _NUM = r"\d+(?:[.,]\d+)?"
 _UNID = rf"(?P<unid>{_MIN}|{_SEG})"
 
+# Quantidade em algarismo ou por extenso — a IA escreve "três aberturas de 2 min"
+# tanto quanto "3 × 2 min".
+_EXTENSO = {"um": 1, "uma": 1, "dois": 2, "duas": 2, "três": 3, "tres": 3,
+            "quatro": 4, "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9,
+            "dez": 10, "doze": 12, "quinze": 15, "vinte": 20}
+_QTD = r"\d{1,2}|" + "|".join(sorted(_EXTENSO, key=len, reverse=True))
+
 # Série principal. Duas escritas cobrem o que aparece nas descrições:
 #   "3×15 min", "10x30s", "3 × (15 min + 5 min)"   →  N × duração
-#   "3 blocos de 15 min", "8 tiros de 30s"          →  N blocos de duração
+#   "3 blocos de 15 min", "três aberturas de 2 min" →  N <esforço> de duração
 _SERIE_RES = (
     re.compile(rf"(?P<n>\d{{1,2}})\s*[x×]\s*\(?\s*(?P<dur>{_NUM})\s*{_UNID}\b", re.IGNORECASE),
     re.compile(
-        rf"(?P<n>\d{{1,2}})\s*(?:blocos?|s[ée]ries?|tiros?|sprints?|intervalos?|"
-        rf"repeti[çc][õo]es|reps?)\s*(?:de\s*)?(?P<dur>{_NUM})\s*{_UNID}\b",
+        rf"\b(?P<n>{_QTD})\s*(?:blocos?|s[ée]ries?|tiros?|sprints?|intervalos?|"
+        rf"repeti[çc][õo]es|reps?|aberturas?|acelera[çc](?:[õo]es|[ãa]o)|arrancadas?|"
+        rf"est[íi]mulos?|esfor[çc]os?|picos?|subidas?|rampas?)"
+        rf"\s*(?:de\s*)?(?P<dur>{_NUM})\s*{_UNID}\b",
         re.IGNORECASE,
     ),
 )
+
+
+def _contagem(txt: str) -> int:
+    return int(txt) if txt.isdigit() else _EXTENSO[txt.lower()]
 
 # "Z3", "Z 4", "Z3/Z4". NÃO casa "Zona 3" — é assim que a legenda de alvos
 # (plano_semana_service._legenda_alvos) escreve as faixas de bpm/watts do atleta,
@@ -52,7 +65,8 @@ _REC_RES = (
 
 _AQUECIMENTO = r"aquecimento|aquecer|aquecendo"
 # "10 min finais em giro fácil" é como a IA costuma fechar a rodagem longa.
-_VOLTA_CALMA = r"volta\s*[àa]\s*calma|volta-calma|desaquecimento|desaquecer|soltura\s+final|finais"
+_VOLTA_CALMA = (r"volta\s*[àa]\s*calma|volta-calma|desaquecimento|desaquecer|soltura\s+final|finais"
+                r"|depois\s+da\s+chegada")
 
 # Marcadores da legenda de alvos anexada pelo app: dali pra baixo é tabela de
 # bpm/watts, não prescrição.
@@ -63,6 +77,29 @@ _SERIES_MIN, _SERIES_MAX = 2, 30
 _ESFORCO_MIN_S, _ESFORCO_MAX_S = 10, 45 * 60
 _RECUP_MIN_S, _RECUP_MAX_S = 10, 30 * 60
 _PONTA_MIN_S, _PONTA_MAX_S = 60, 60 * 60
+
+
+# Cadência prescrita para o esforço → faixa (piso, teto) em rpm. Vai como alvo de
+# cadência no step do relógio: é ele que avisa "aumente o giro" no meio do drill.
+_CAD_FAIXA = re.compile(r"(\d{2,3})\s*(?:[-–]|a|até)\s*(\d{2,3})\s*rpm", re.IGNORECASE)
+_CAD_ACIMA = re.compile(r"(?:acima\s+de|mais\s+de|pelo\s+menos|>)\s*(\d{2,3})\s*rpm", re.IGNORECASE)
+_CAD_ABAIXO = re.compile(r"(?:abaixo\s+de|menos\s+de|<)\s*(\d{2,3})\s*rpm", re.IGNORECASE)
+_CAD_UNICA = re.compile(r"(\d{2,3})\s*rpm", re.IGNORECASE)
+_CAD_MARGEM = 20     # "acima de 100 rpm" → 100-120: teto que ainda é pedalar, não girar solto
+
+
+def _cadencia(trecho: str) -> tuple[int, int] | None:
+    if m := _CAD_FAIXA.search(trecho):
+        lo, hi = sorted((int(m.group(1)), int(m.group(2))))
+    elif m := _CAD_ACIMA.search(trecho):
+        lo = int(m.group(1)); hi = lo + _CAD_MARGEM
+    elif m := _CAD_ABAIXO.search(trecho):
+        hi = int(m.group(1)); lo = hi - _CAD_MARGEM
+    elif m := _CAD_UNICA.search(trecho):
+        lo, hi = int(m.group(1)) - 5, int(m.group(1)) + 5
+    else:
+        return None
+    return (lo, hi) if 30 <= lo < hi <= 160 else None
 
 
 def _segundos(valor: str, unidade: str) -> int:
@@ -142,7 +179,7 @@ def parse_prescricao(descricao: str | None) -> dict | None:
     for i, frase in enumerate(frases):
         for padrao in _SERIE_RES:
             for m in padrao.finditer(frase):
-                n = int(m.group("n"))
+                n = _contagem(m.group("n"))
                 esforco_s = _segundos(m.group("dur"), m.group("unid"))
                 if not (_SERIES_MIN <= n <= _SERIES_MAX):
                     continue
@@ -158,7 +195,8 @@ def parse_prescricao(descricao: str | None) -> dict | None:
     # Zona do esforço: a que aparece depois do "N×D min" e antes de se falar em
     # recuperação (senão a Z1 da recuperação viraria o alvo do bloco).
     corte = re.search(_REC_PALAVRA, resto, re.IGNORECASE)
-    zona_esforco = _primeira_zona(resto[:corte.start()] if corte else resto)
+    qualificacao = resto[:corte.start()] if corte else resto
+    zona_esforco = _primeira_zona(qualificacao)
     if zona_esforco is None:
         zona_esforco = _primeira_zona(frases[i_serie])
 
@@ -176,6 +214,7 @@ def parse_prescricao(descricao: str | None) -> dict | None:
         "zona_aquecimento": zona_aquecimento,
         "volta_calma_s": volta_calma_s,
         "zona_volta_calma": zona_volta_calma,
+        "cadencia": _cadencia(qualificacao),
     }
 
 
@@ -187,14 +226,11 @@ def parse_prescricao(descricao: str | None) -> dict | None:
 # 10 s no fim". Sem ler isso o gráfico e o relógio mostravam 95 min de Z2 liso, e
 # o atleta não tinha como saber QUANDO fazer o que o texto pedia.
 
-_INSERCAO_RES = _SERIE_RES + (
-    re.compile(
-        rf"(?P<n>\d{{1,2}})\s*(?:acelera[çc][õo]es|arrancadas)\s*(?:de\s*)?(?P<dur>{_NUM})\s*{_UNID}\b",
-        re.IGNORECASE,
-    ),
-)
-
 # Onde a inserção entra na rodagem. Sem marcador, vai pro meio.
+# "Depois, três aberturas": o texto está narrando a sessão em ordem, e a
+# inserção começa onde terminou o que veio antes dela.
+_POS_SEQUENCIA = re.compile(r"\b(?:depois|em\s+seguida|na\s+sequ[êe]ncia|ent[ãa]o|seguid[oa]s?\s+de)\b",
+                            re.IGNORECASE)
 _POS_APOS = re.compile(rf"(?:ap[óo]s|depois\s+de)\s*({_NUM})\s*{_UNID}\b", re.IGNORECASE)
 _POS_MEIO = re.compile(r"\bmeio\b|\bmetade\b", re.IGNORECASE)
 _POS_FIM = re.compile(r"\bfim\b|\bfinal\b|\b[úu]ltim[oa]s?\b|antes\s+d[ao]\s+(?:volta|desaquec|soltura)",
@@ -206,11 +242,13 @@ _POS_INICIO = re.compile(r"in[íi]cio|come[çc]o|(?:ap[óo]s|depois\s+d)o\s+aque
 # seguem a zona da rodagem (é o que o texto pede: "antes de a FC sair de Z2").
 # Força vem antes de giro: "marcha pesada 60 rpm" também cita rpm.
 _ROTULOS = (
+    (re.compile(r"abertura", re.IGNORECASE), "abertura", 4),
     (re.compile(r"sprint", re.IGNORECASE), "sprint", 5),
     (re.compile(r"acelera|arrancad", re.IGNORECASE), "aceleração", 5),
     (re.compile(r"\btiros?\b", re.IGNORECASE), "tiro", 5),
     (re.compile(r"for[çc]a|marcha\s+pesada|torque|cad[êe]ncia\s+baixa", re.IGNORECASE), "força", None),
     (re.compile(r"giro|drill|rpm|cad[êe]ncia\s+alta|spin", re.IGNORECASE), "giro", None),
+    (re.compile(r"subida|rampa", re.IGNORECASE), "subida", None),
 )
 
 _NOTA_MAX = 80
@@ -237,13 +275,35 @@ def _nota_insercao(rotulo: str, resto: str) -> str:
     return nota if len(nota) <= _NOTA_MAX else nota[:_NOTA_MAX - 1].rstrip() + "…"
 
 
-def _posicao(frase: str, antes_da_serie: str) -> tuple[str, int | None]:
+_AQUECIMENTO_IMPLICITO = re.compile(r"f[áa]cil|progressiv|solt", re.IGNORECASE)
+_DUR_INICIAL = re.compile(rf"^\s*({_NUM})\s*{_UNID}\b", re.IGNORECASE)
+
+
+def _duracao_inicial(trecho: str) -> int | None:
+    """"45 min de base aeróbica…" → 2700: a frase que abre com a duração é um
+    trecho da sessão narrada em ordem."""
+    m = _DUR_INICIAL.search(trecho)
+    return _segundos(m.group(1), m.group("unid")) if m else None
+
+
+def _posicao(frase: str, antes_da_serie: str, decorrido_s: int | None,
+             anterior_tem_insercao: bool) -> tuple[str, int | None]:
+    """(posição, início em segundos desde o começo da SESSÃO).
+
+    `decorrido_s` é quanto o texto já narrou antes desta frase ("20 min de
+    aquecimento. 45 min de base aeróbica. Depois, …" → 65 min)."""
     m = _POS_APOS.search(antes_da_serie)
     if m and not re.search(_AQUECIMENTO, m.group(0), re.IGNORECASE):
         return "apos", _segundos(m.group(1), m.group("unid"))
-    for padrao, nome in ((_POS_MEIO, "meio"), (_POS_FIM, "fim"), (_POS_INICIO, "inicio")):
+    for padrao, nome in ((_POS_INICIO, "inicio"), (_POS_MEIO, "meio"), (_POS_FIM, "fim")):
         if padrao.search(frase):
             return nome, None
+    if _POS_SEQUENCIA.search(antes_da_serie):
+        if anterior_tem_insercao:
+            return "seguinte", None
+        proprio = _duracao_inicial(antes_da_serie) or 0     # "15 min fácil, depois 3×…"
+        if decorrido_s or proprio:
+            return "sequencia", (decorrido_s or 0) + proprio
     return "meio", None
 
 
@@ -251,8 +311,10 @@ def parse_continuo(descricao: str | None) -> dict | None:
     """Pontas e inserções de um treino CONTÍNUO (rodagem Z2, recuperação).
 
     Cada inserção traz séries, duração, zona (None = a da rodagem), recuperação
-    entre elas (None = quem chama decide), onde entra ("inicio"/"meio"/"fim"/
-    "apos" + `apos_s`), um rótulo curto e a nota que vai pro step do relógio.
+    entre elas (None = quem chama decide), cadência (piso, teto) quando o texto
+    dá rpm, onde entra — "inicio"/"meio"/"fim"/"seguinte" (logo depois da
+    inserção anterior) ou "apos"/"sequencia" com `inicio_s` contado do começo da
+    sessão —, um rótulo curto e a nota que vai pro step do relógio.
     None quando o texto não diz nada além de "rodagem em Z2".
     """
     if not descricao or not descricao.strip():
@@ -261,16 +323,26 @@ def parse_continuo(descricao: str | None) -> dict | None:
     texto = _FIM_DA_PRESCRICAO.split(descricao)[0]
     frases = _frases(texto)
 
+    # Duração com que cada frase abre. A primeira costuma ser a sessão inteira
+    # ("90 min de rodagem em Z2 com aberturas…") — é a maior de todas, e não
+    # conta como trecho narrado.
+    duracoes = [_duracao_inicial(f) for f in frases]
+    if duracoes and duracoes[0] and all(duracoes[0] > d for d in duracoes[1:] if d):
+        duracoes[0] = None
+
     insercoes: list[dict] = []
+    frases_com_insercao: set[int] = set()
     for i, frase in enumerate(frases):
         ocupado: list[tuple[int, int]] = []
-        for padrao in _INSERCAO_RES:
+        decorrido = sum(d for k, d in enumerate(duracoes[:i]) if d and k not in frases_com_insercao)
+        for padrao in _SERIE_RES:
             for m in padrao.finditer(frase):
                 if any(a < m.end() and m.start() < b for a, b in ocupado):
                     continue
-                n = int(m.group("n"))
+                n = _contagem(m.group("n"))
                 esforco_s = _segundos(m.group("dur"), m.group("unid"))
-                if not (_SERIES_MIN <= n <= _SERIES_MAX):
+                # Uma inserção pode ser um bloco só ("um bloco de 2 min em Z4").
+                if not (1 <= n <= _SERIES_MAX):
                     continue
                 if not (_ESFORCO_MIN_S <= esforco_s <= _ESFORCO_MAX_S):
                     continue
@@ -283,20 +355,30 @@ def parse_continuo(descricao: str | None) -> dict | None:
                 rotulo, zona = _rotulo_insercao(m.group(0) + qualificacao,
                                                 _primeira_zona(qualificacao))
                 recuperacao_s, zona_recuperacao = _recuperacao(frases, i, resto)
-                posicao, apos_s = _posicao(frase, frase[:m.start()])
+                posicao, inicio_s = _posicao(frase, frase[:m.start()], decorrido,
+                                             (i - 1) in frases_com_insercao or bool(insercoes and i in frases_com_insercao))
                 insercoes.append({
                     "series": n,
                     "esforco_s": esforco_s,
                     "zona_esforco": zona,
                     "recuperacao_s": recuperacao_s,
                     "zona_recuperacao": zona_recuperacao,
+                    "cadencia": _cadencia(qualificacao),
                     "posicao": posicao,
-                    "apos_s": apos_s,
+                    "inicio_s": inicio_s,
                     "rotulo": rotulo,
                     "nota": _nota_insercao(rotulo, qualificacao),
                 })
+                frases_com_insercao.add(i)
 
     aquecimento_s, zona_aquecimento = _ponta(frases, _AQUECIMENTO)
+    if aquecimento_s is None:
+        # "15 min de giro fácil de Z1 para Z2" abrindo a narração é o aquecimento,
+        # mesmo sem a palavra.
+        k = next((k for k, d in enumerate(duracoes) if d and k not in frases_com_insercao), None)
+        if (k is not None and _PONTA_MIN_S <= duracoes[k] <= _PONTA_MAX_S
+                and _primeira_zona(frases[k]) == 1 and _AQUECIMENTO_IMPLICITO.search(frases[k])):
+            aquecimento_s, zona_aquecimento = duracoes[k], 1
     volta_calma_s, zona_volta_calma = _ponta(frases, _VOLTA_CALMA)
     if not insercoes and aquecimento_s is None and volta_calma_s is None:
         return None
