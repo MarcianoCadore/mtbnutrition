@@ -230,6 +230,28 @@ _TOOLS = [
         },
     },
     {
+        "name": "desfazer_alteracao",
+        "description": (
+            "Volta a semana EXATAMENTE como estava antes da última alteração (do chat, do "
+            "portal, da adaptação automática ou do gerador de semana). USE SEMPRE que o atleta "
+            "pedir para desfazer, voltar como estava, reverter ou disser que a semana foi "
+            "estragada. Uma chamada desfaz a última alteração inteira, mesmo que ela tenha "
+            "mexido em vários dias; chame de novo só se ele pedir para voltar mais um passo."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "semana_inicio": {
+                    "type": "string",
+                    "description": (
+                        "Opcional: segunda-feira da semana, formato YYYY-MM-DD. Sem ela, desfaz "
+                        "a alteração mais recente em qualquer semana."
+                    ),
+                }
+            },
+        },
+    },
+    {
         "name": "configurar_cinta_fc",
         "description": (
             "Define se o atleta usa cinta cardíaca. USE quando ele disser que NÃO tem/não usa "
@@ -422,6 +444,12 @@ async def _build_sistema(user_id: str) -> str:
         "mesmo dia. Quando um dia de bike também tem musculação, ela aparece na linha "
         "'+ ACADEMIA' logo abaixo do treino daquele dia.",
         "",
+        "== DESFAZER ==",
+        "Pedido de desfazer/voltar como estava é desfazer_alteracao, nunca adicionar_treino. "
+        "Recriar os dias de memória inventa uma semana nova: em 01/11/2026 um 'desfazer' feito "
+        "assim pôs 4h de Z2 no domingo que o atleta tinha mandado tirar. Depois de desfazer, "
+        "mostre a semana como a ferramenta devolveu, sem acrescentar nada.",
+        "",
         "== FREQUÊNCIA CARDÍACA NÃO CONFIÁVEL ==",
         "Se o atleta disser que a FC de um treino não vale (cinta sem bateria, bateria fraca, "
         "cinta solta, esqueceu/não usou a cinta, FC travada ou absurda), NÃO responda só com "
@@ -510,6 +538,14 @@ async def _build_sistema(user_id: str) -> str:
         pass
 
     return "\n".join(linhas)
+
+
+def _hora_local(iso: str) -> str:
+    """'2026-11-01T22:48:50+00:00' → '01/11 19:48' (horário de Brasília)."""
+    try:
+        return datetime.fromisoformat(iso).astimezone(_TZ).strftime("%d/%m %H:%M")
+    except (TypeError, ValueError):
+        return iso
 
 
 async def _cancelar_no_garmin(user_id: str, ids: list) -> None:
@@ -640,6 +676,25 @@ async def _executar_ferramenta(user_id: str, nome: str, args: dict) -> str:
             )
             return "\n".join(p for p in partes if p)
 
+        elif nome == "desfazer_alteracao":
+            from app.services.semana_versao_service import restaurar_versao_anterior
+            try:
+                r = await restaurar_versao_anterior(user_id, args.get("semana_inicio") or None)
+            except LookupError as exc:
+                return f"Erro: {exc}"
+            await _cancelar_no_garmin(user_id, r["garmin_ids_cancelar"])
+            hora = _hora_local(r["versao_de"])
+            linhas = [f"Semana de {r['semana_inicio']} voltou para a versão salva às {hora} "
+                      f"(antes da alteração feita por: {r['origem_desfeita']})."]
+            if not r["dias_restaurados"]:
+                linhas.append("Nenhum dia mudou: a versão anterior era igual à atual.")
+            linhas.append("Semana agora:")
+            linhas.extend(_linhas_treinos(r["treinos"], desc_max=120))
+            if r["garmin_ids_cancelar"]:
+                linhas.append("Os treinos que estavam no Garmin foram cancelados — reenvie pelo "
+                              "botão do portal.")
+            return "\n".join(linhas)
+
         elif nome == "configurar_cinta_fc":
             from app.services.avaliacao_service import (
                 definir_uso_cinta, reavaliar_treinos_recentes,
@@ -716,49 +771,53 @@ async def responder(user_id: str, mensagem: str) -> tuple[str, bool]:
 
     resposta = None
     ferramentas_usadas = False
-    for _ in range(8):
-        try:
-            resp = await _client.messages.create(
-                model=_MODEL,
-                max_tokens=2000,
-                system=[{
-                    "type": "text",
-                    "text": sistema,
-                    "cache_control": {"type": "ephemeral"},
-                }],
-                messages=messages,
-                tools=_TOOLS,
-            )
-        except Exception:
-            resposta = "Não consegui processar sua mensagem agora. Tente novamente em instantes."
-            break
+    # Uma mensagem do atleta = uma alteração: tudo o que as ferramentas gravarem
+    # nesta volta divide a mesma foto da semana, e um "desfazer" volta tudo junto.
+    from app.services.semana_versao_service import lote
+    with lote("chat"):
+        for _ in range(8):
+            try:
+                resp = await _client.messages.create(
+                    model=_MODEL,
+                    max_tokens=2000,
+                    system=[{
+                        "type": "text",
+                        "text": sistema,
+                        "cache_control": {"type": "ephemeral"},
+                    }],
+                    messages=messages,
+                    tools=_TOOLS,
+                )
+            except Exception:
+                resposta = "Não consegui processar sua mensagem agora. Tente novamente em instantes."
+                break
 
-        await custo_ia_service.registrar(user_id, "chat", _MODEL, resp)
+            await custo_ia_service.registrar(user_id, "chat", _MODEL, resp)
 
-        if resp.stop_reason == "tool_use":
-            ferramentas_usadas = True
-            assistant_content = _content_to_api(resp.content)
-            messages.append({"role": "assistant", "content": assistant_content})
+            if resp.stop_reason == "tool_use":
+                ferramentas_usadas = True
+                assistant_content = _content_to_api(resp.content)
+                messages.append({"role": "assistant", "content": assistant_content})
 
-            tool_results = []
-            for block in resp.content:
-                if block.type == "tool_use":
-                    resultado = await _executar_ferramenta(user_id, block.name, block.input)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": resultado,
-                    })
-            messages.append({"role": "user", "content": tool_results})
+                tool_results = []
+                for block in resp.content:
+                    if block.type == "tool_use":
+                        resultado = await _executar_ferramenta(user_id, block.name, block.input)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": resultado,
+                        })
+                messages.append({"role": "user", "content": tool_results})
 
-        else:
-            for block in resp.content:
-                if hasattr(block, "text"):
-                    resposta = block.text.strip()
-                    break
-            if not resposta:
-                resposta = "Não consegui gerar uma resposta."
-            break
+            else:
+                for block in resp.content:
+                    if hasattr(block, "text"):
+                        resposta = block.text.strip()
+                        break
+                if not resposta:
+                    resposta = "Não consegui gerar uma resposta."
+                break
 
     if resposta is None:
         resposta = "Não consegui completar a operação. Tente novamente."

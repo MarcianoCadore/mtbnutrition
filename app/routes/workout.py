@@ -200,6 +200,8 @@ async def salvar_semana(request: Request, plano: PlanoSemanal):
                 data["treinos"][i] = saved
         data["treinos"].extend(extras_existentes)
 
+    from app.services.semana_versao_service import guardar_versao
+    await guardar_versao(user_id, plano.semana_inicio, "portal", db=db)
     data["atualizado_em"] = _dt.now(timezone.utc).isoformat()
     await db.semanas.replace_one(
         {"semana_inicio": plano.semana_inicio, "user_id": user_id},

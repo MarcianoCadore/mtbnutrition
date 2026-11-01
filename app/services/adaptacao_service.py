@@ -537,6 +537,12 @@ async def aplicar_ajustes(user_id: str, semana_inicio: str, proposta: dict) -> d
     agora = datetime.now(timezone.utc).isoformat()
     aplicados, garmin_falhou = [], False
 
+    # A adaptação muda o plano debaixo do atleta: guarda a semana como estava
+    # (o chat consegue desfazer) e troca o carimbo de versão, senão uma aba do
+    # portal aberta antes salvaria por cima do ajuste sem levar 409.
+    from app.services.semana_versao_service import guardar_versao
+    await guardar_versao(str(user_id), semana_inicio, "adaptacao", db=db)
+
     for aj in proposta["ajustes"]:
         data_iso = aj["data"]
         antes = por_data.get(data_iso) or {}
@@ -549,6 +555,7 @@ async def aplicar_ajustes(user_id: str, semana_inicio: str, proposta: dict) -> d
             "treinos.$.descricao": "" if virou_descanso else aj["descricao"],
             "treinos.$.cadencia_rpm": None if virou_descanso else aj.get("cadencia_rpm"),
             "treinos.$.garmin_workout_id": None,
+            "atualizado_em": agora,
             "treinos.$.ajuste_ia": {
                 "motivo": aj.get("motivo") or proposta.get("resumo") or "",
                 "aplicado_em": agora,

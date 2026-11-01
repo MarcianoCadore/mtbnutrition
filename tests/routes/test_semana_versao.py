@@ -125,3 +125,18 @@ class TestDiaJaRealizado:
 
         doc = run(fake_db.semanas.find_one({"semana_inicio": SEG, "user_id": uid}))
         assert doc["treinos"][0]["tipo"] == "TEMPO"
+
+
+class TestFotoAntesDeSalvar:
+    def test_salvar_guarda_a_semana_anterior_para_o_desfazer(self, auth_client, fake_db, run):
+        client, uid = auth_client
+        run(fake_db.semanas.insert_one({
+            "semana_inicio": SEG, "user_id": uid, "objetivo": "",
+            "treinos": [_treino(QUA, "TIROS")], "atualizado_em": "v1",
+        }))
+
+        client.post("/workout/semana", json=_payload([_treino(QUA, "TEMPO")], "v1"))
+
+        foto = run(fake_db.semanas_versoes.find_one({"user_id": uid}))
+        assert foto["origem"] == "portal"
+        assert foto["doc"]["atualizado_em"] == "v1"

@@ -14,6 +14,7 @@ Regras de negócio:
 import logging
 from datetime import datetime, timedelta, timezone
 from app.services.mongo_service import get_db
+from app.services.semana_versao_service import agora_versao, guardar_versao, lote
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,9 @@ async def _set_treino_dia(user_id: str, data_iso: str, campos: dict, db) -> None
     """Atualiza os campos de treino de data_iso. 'campos' deve incluir todos os
     campos necessários (tipo, duracao_min, etc.) — faz $set no item existente."""
     sem = _semana_inicio(data_iso)
+    # Foto da semana antes de mexer (o "desfazer" volta para ela) — uma por
+    # lote, então os dois dias de um mover_treino contam como uma alteração.
+    await guardar_versao(user_id, sem, db=db)
     await _garantir_dia(user_id, data_iso, db)
     # Usa o operador posicional para atualizar o item com a data certa — via
     # $elemMatch pra garantir que bate no primário mesmo se houver um "extra"
@@ -109,13 +113,22 @@ async def _set_treino_dia(user_id: str, data_iso: str, campos: dict, db) -> None
             "user_id": user_id,
             "treinos": {"$elemMatch": {"data": data_iso, "origem": {"$ne": "extra"}}},
         },
-        {"$set": update},
+        # Novo carimbo de versão: sem ele, uma aba do portal ou o /semana que
+        # leu a semana antes desta escrita gravaria por cima sem levar 409.
+        {"$set": {**update, "atualizado_em": agora_versao()}},
     )
 
 
 # ── mover treino ─────────────────────────────────────────────────────────────
 
 async def mover_treino(user_id: str, origem_iso: str, destino_iso: str, modo: str) -> dict:
+    # Grava dois dias: um lote só, senão o "desfazer" voltaria ao meio do caminho
+    # (destino já com o treino, origem ainda com ele também).
+    with lote("edicao"):
+        return await _mover_treino(user_id, origem_iso, destino_iso, modo)
+
+
+async def _mover_treino(user_id: str, origem_iso: str, destino_iso: str, modo: str) -> dict:
     """Move o treino de origem_iso para destino_iso.
 
     modo:

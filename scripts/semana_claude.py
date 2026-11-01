@@ -10,7 +10,9 @@ terminal, e não uma chamada cobrada. Este script é a ponte:
     2. `prompt`  → imprime o prompt da próxima semana, já com o parecer dentro.
     3. `salvar`  → recebe o JSON gerado, passa pelas MESMAS validações do app
        (tipos, teto de duração, regras de agenda, fase da prova, taper, legenda
-       de zonas, potenciômetro) e grava em `semanas`.
+       de zonas, potenciômetro) e grava em `semanas` — só se a semana-alvo ainda
+       estiver na versão que o `prompt` leu (`--base-versao`).
+    4. `desfazer` → volta a semana para antes da última alteração.
 
 O passo 3 é o que importa: nada entra no banco cru. Quem gera muda, as travas
 que protegem o atleta não.
@@ -144,12 +146,36 @@ async def _contexto(user_id: str, semana: str):
     return await montar_contexto_semana(user_id, semana, parecer_pronto=parecer)
 
 
+def _versao(doc: dict | None) -> str:
+    """Carimbo da semana-alvo: "nova" se ainda não existe."""
+    if not doc:
+        return "nova"
+    return str(doc.get("atualizado_em") or "sem-versao")
+
+
+async def _mudancas_desde(user_id: str, semana: str, base: str) -> list[str]:
+    """Quem mexeu na semana depois que o prompt foi lido (fotos tiradas antes de
+    cada escrita, então cada foto nova é uma alteração)."""
+    from app.services.chat_service import _hora_local
+
+    filtro = {"user_id": user_id, "semana_inicio": semana}
+    if base not in ("nova", "sem-versao"):
+        filtro["criado_em"] = {"$gte": base}
+    return [f"{_hora_local(v['criado_em'])} — {v['origem']}"
+            async for v in get_db().semanas_versoes.find(filtro).sort("criado_em", 1)]
+
+
 async def cmd_prompt(args):
     u = await _atleta(args.user_id)
     ctx = await _contexto(args.user_id, args.semana)
     origem = (ctx["parecer"] or {}).get("modelo", "nenhum")
+    alvo = await get_db().semanas.find_one(
+        {"semana_inicio": ctx["proxima"], "user_id": args.user_id})
     print(f"### ATLETA: {u.get('nome')} | semana base: {args.semana} "
           f"→ gerando: {ctx['proxima']} | parecer: {origem}")
+    # O salvar só grava se a semana-alvo ainda estiver nesta versão: o atleta
+    # pode estar mexendo nela pelo chat ou pelo portal enquanto o plano é escrito.
+    print(f"### BASE_VERSAO: {_versao(alvo)}  (passe em salvar --base-versao)")
     print("### SISTEMA")
     print(ctx["sistema"])
     print("### PROMPT (responda só com o JSON do plano)")
@@ -174,6 +200,24 @@ async def cmd_salvar(args):
     if existente and any(t.get("resultado") for t in existente.get("treinos", [])):
         raise SystemExit(
             f"❌ {proxima} já tem treino com resultado registrado — não vou sobrescrever.")
+
+    # Em 01/11/2026 este salvar gravou por cima de uma semana que o atleta
+    # estava ajustando pelo chat NAQUELE momento (Força na sexta, domingo de
+    # folga): ele perdeu os ajustes e achou que o chat tinha estragado tudo.
+    # Gravar exige a versão lida no `prompt`; se a semana mudou depois, para.
+    versao_atual = _versao(existente)
+    if args.base_versao is None and not args.simular:
+        raise SystemExit(
+            f"❌ Falta --base-versao. Rode `prompt` e passe o BASE_VERSAO que ele "
+            f"imprimir (agora a semana {proxima} está em {versao_atual}).")
+    if args.base_versao is not None and args.base_versao != versao_atual:
+        quem = await _mudancas_desde(args.user_id, proxima, args.base_versao)
+        detalhe = "\n".join(f"   {q}" for q in quem) or "   (sem registro de quem mudou)"
+        raise SystemExit(
+            f"❌ A semana {proxima} mudou depois do prompt "
+            f"({args.base_versao} → {versao_atual}):\n{detalhe}\n"
+            "Não gravei. Mostre ao atleta o que está salvo agora e pergunte antes de "
+            "sobrescrever — ele pode estar ajustando a semana pelo chat ou pelo portal.")
 
     # O plano vem da IA, mas o que o dia JÁ tem no banco é do atleta: o id do
     # workout no Garmin (sem ele o reenvio não consegue apagar o antigo e o
@@ -203,6 +247,8 @@ async def cmd_salvar(args):
     if args.simular:
         print(f"(simulação — nada gravado) {u.get('nome')} | {proxima}")
     else:
+        from app.services.semana_versao_service import guardar_versao
+        await guardar_versao(args.user_id, proxima, "semana_claude", db=db)
         await db.semanas.replace_one(
             {"semana_inicio": proxima, "user_id": args.user_id}, doc, upsert=True)
         print(f"✅ semana {proxima} salva para {u.get('nome')}"
@@ -215,6 +261,30 @@ async def cmd_salvar(args):
         ac = " +ACADEMIA" if t.get("academia") else ""
         print(f"   {t['data']}  {t['tipo']:<12} {dur:>7}{ac}  {(t.get('descricao') or '')[:70]}")
     print("\nNão enviei nada ao Garmin — isso continua sendo um clique seu no portal.")
+
+
+async def cmd_desfazer(args):
+    """Volta a semana para a versão anterior à última alteração.
+
+    O mesmo desfazer do chat: copia a foto guardada antes da escrita — nunca
+    reconstrói a semana de memória.
+    """
+    from app.services.semana_versao_service import restaurar_versao_anterior
+    from app.services.chat_service import _cancelar_no_garmin, _hora_local, _linhas_treinos
+
+    u = await _atleta(args.user_id)
+    try:
+        r = await restaurar_versao_anterior(args.user_id, args.alvo)
+    except LookupError as exc:
+        raise SystemExit(f"❌ {exc}")
+    await _cancelar_no_garmin(args.user_id, r["garmin_ids_cancelar"])
+    print(f"✅ {u.get('nome')} | semana {r['semana_inicio']} voltou para a versão de "
+          f"{_hora_local(r['versao_de'])} (desfeito: {r['origem_desfeita']}) | "
+          f"dias: {', '.join(r['dias_restaurados'])}")
+    for linha in _linhas_treinos(r["treinos"], desc_max=90):
+        print(linha)
+    if r["garmin_ids_cancelar"]:
+        print(f"Garmin: cancelei {len(r['garmin_ids_cancelar'])} treino(s) — reenvio é pelo portal.")
 
 
 def main():
@@ -233,6 +303,11 @@ def main():
     ss = sub.add_parser("salvar", help="Valida e salva o plano gerado (JSON)")
     ss.add_argument("--arquivo", default="-", help="Arquivo JSON ou - para stdin")
     ss.add_argument("--simular", action="store_true", help="Mostra o resultado sem gravar")
+    ss.add_argument("--base-versao", default=None,
+                    help="BASE_VERSAO impresso pelo `prompt`; o salvar recusa se a semana mudou")
+    sd = sub.add_parser("desfazer", help="Volta a semana para antes da última alteração")
+    sd.add_argument("--alvo", default=None,
+                    help="Segunda-feira da semana a desfazer (padrão: a última alterada)")
 
     args = p.parse_args()
     comandos = {
@@ -240,6 +315,7 @@ def main():
         "parecer-salvar": cmd_parecer_salvar,
         "prompt": cmd_prompt,
         "salvar": cmd_salvar,
+        "desfazer": cmd_desfazer,
     }
     asyncio.run(comandos[args.cmd](args))
 

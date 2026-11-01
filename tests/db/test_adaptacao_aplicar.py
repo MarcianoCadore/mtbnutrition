@@ -200,3 +200,20 @@ class TestUmaAdaptacaoPorDesvio:
     async def test_outro_dia_e_outro_desvio(self, fake_db):
         assert await ad.claim_adaptacao(UID, QUI) is True
         assert await ad.claim_adaptacao(UID, SEX) is True
+
+
+class TestVersaoDaSemana:
+    async def test_guarda_a_semana_e_troca_o_carimbo(self, fake_db, garmin_falso):
+        """A adaptação muda o plano sozinha: tem que dar para desfazer, e o portal
+        aberto antes dela não pode salvar por cima sem levar 409."""
+        await fake_db.semanas.insert_one({**_semana(), "atualizado_em": "v1"})
+        await ad.aplicar_ajustes(UID, SEG, _proposta([{
+            "data": SEX, "tipo": "RECUPERACAO", "duracao_min": 60,
+            "descricao": "Pedal leve Z1.", "cadencia_rpm": None, "motivo": "x",
+        }]))
+
+        doc = await fake_db.semanas.find_one({"semana_inicio": SEG, "user_id": UID})
+        assert doc["atualizado_em"] != "v1"
+        foto = await fake_db.semanas_versoes.find_one({"semana_inicio": SEG})
+        assert foto["origem"] == "adaptacao"
+        assert next(t for t in foto["doc"]["treinos"] if t["data"] == SEX)["tipo"] == "VO2MAX"
