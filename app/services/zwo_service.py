@@ -2,8 +2,12 @@
 
 O .zwo é o padrão de fato dos apps de home trainer (Zwift, TrainerRoad, MyWhoosh,
 Rouvy…): a potência é expressa como **fração do FTP** (0.75 = 75% do FTP), então
-o arquivo é RELATIVO — cada atleta baixa o seu e o próprio software escala pelo
-FTP dele. Por isso a exportação não exige FTP configurado no nosso app.
+o arquivo é RELATIVO e a exportação não exige FTP configurado no nosso app.
+
+Quando o atleta TEM FTP salvo, ele vai junto: `<ftpOverride>` faz o Zwift escalar
+pelo FTP do app e não pelo do perfil de lá, e os avisos de texto trazem os watts.
+O MyWhoosh ignora o override e multiplica pelo FTP do perfil dele — os watts no
+aviso são o que deixa a divergência visível no meio do treino.
 
 A fonte da estrutura é a MESMA usada para o Garmin (`preview_estrutura`, que lê
 a série da descrição do dia e completa com o molde do tipo): fase
@@ -59,6 +63,12 @@ def _fmt_dur(segundos: int) -> str:
     return f"{m}min" if m else f"{s}s"
 
 
+def _alvo(pct: float, ftp: int | None) -> str:
+    """'113% FTP' — e, com FTP salvo, '113% FTP (362 W)'."""
+    txt = f"{round(pct * 100)}% FTP"
+    return f"{txt} ({round(pct * ftp)} W)" if ftp else txt
+
+
 def _mid_pct(zona: int | None) -> float:
     """Potência-alvo de um bloco fixo da zona (meio da faixa prescritível)."""
     lo, hi = faixa_util_pct(zona or 0)
@@ -84,9 +94,11 @@ def build_zwo_xml(
     descricao: str | None = None,
     autor: str = "IA Performance",
     antecipacao_s: int = ANTECIPACAO_PADRAO_S,
+    ftp: int | None = None,
 ) -> str | None:
     """Monta o .zwo (Zwift Workout) do treino. Retorna a string XML, ou None se o
-    tipo não tiver estrutura. Potências relativas ao FTP — não exige FTP salvo."""
+    tipo não tiver estrutura. Potências relativas ao FTP — não exige FTP salvo;
+    com `ftp`, grava o `<ftpOverride>` e os watts nos avisos."""
     dados = preview_estrutura(tipo, duracao_min, descricao=descricao)
     if dados is None:
         return None
@@ -112,8 +124,11 @@ def build_zwo_xml(
                 f'      <textevent timeoffset="1" message={quoteattr(seg["nota"])}/>'
             )
         elif fase == "interval" and (zona or 0) >= 4:
+            msg = _rotulo(fase, zona) + "!"
+            if ftp:
+                msg += f" {round(_mid_pct(zona) * ftp)} W"
             eventos.append(
-                f'      <textevent timeoffset="1" message={quoteattr(_rotulo(fase, zona) + "!")}/>'
+                f'      <textevent timeoffset="1" message={quoteattr(msg)}/>'
             )
         # Antecipação: no fim deste bloco, anuncia o próximo.
         if i + 1 < total:
@@ -123,7 +138,7 @@ def build_zwo_xml(
             if prox["fase"] in ("warmup", "cooldown"):
                 msg = f"Em {antecipacao_s}s: {rot} ({_fmt_dur(pdur)})."
             else:
-                msg = f"Em {antecipacao_s}s: {rot} — {_fmt_dur(pdur)} a {round(_mid_pct(prox['zona']) * 100)}% FTP."
+                msg = f"Em {antecipacao_s}s: {rot} — {_fmt_dur(pdur)} a {_alvo(_mid_pct(prox['zona']), ftp)}."
             off = max(0, dur - antecipacao_s)
             eventos.append(f'      <textevent timeoffset="{off}" message={quoteattr(msg)}/>')
         else:
@@ -153,7 +168,8 @@ def build_zwo_xml(
         f'  <name>{escape(nome)}</name>\n'
         f'  <description>{escape(descricao)}</description>\n'
         '  <sportType>bike</sportType>\n'
-        '  <tags>\n'
+        + (f'  <ftpOverride>{int(ftp)}</ftpOverride>\n' if ftp else '')
+        + '  <tags>\n'
         f'    <tag name={quoteattr(tipo)}/>\n'
         '  </tags>\n'
         '  <workout>\n'

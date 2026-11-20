@@ -355,6 +355,13 @@ async def salvar_ftp(user_id: str, ftp: int, modo: str | None = None,
     except Exception as exc:
         logger.warning("histórico de FTP não registrado para %s: %s", user_id, exc)
 
+    # Os watts da legenda dos treinos já montados acompanham o FTP novo.
+    try:
+        from app.services.plano_semana_service import atualizar_legenda_futura
+        await atualizar_legenda_futura(user_id)
+    except Exception as exc:
+        logger.warning("legenda de alvos não atualizada para %s: %s", user_id, exc)
+
     return {"ftp": ftp, "potencia_modo": modo, "zonas": calc_zonas_potencia(ftp)}
 
 

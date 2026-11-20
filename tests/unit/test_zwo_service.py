@@ -125,3 +125,33 @@ def test_nome_e_descricao_escapados():
     root = ET.fromstring(xml)
     assert root.find("name").text == "A & B <c>"
     assert root.find("description").text == "x < y & z"
+
+
+def test_ftp_do_atleta_vai_no_arquivo():
+    """Com FTP salvo, o Zwift escala pelo FTP do app (ftpOverride) e os avisos
+    trazem os watts — no MyWhoosh, que ignora o override, é o aviso que mostra
+    a divergência com o FTP do perfil de lá."""
+    root, xml = _root("VO2MAX", 62, ftp=320)
+    assert root.find("ftpOverride").text == "320"
+    # a potência continua relativa: o override só troca a base
+    assert root.find("workout").find("SteadyState").get("Power") is not None
+    assert "(362 W)" in xml           # 113% de 320
+    assert "Esforço Z5! 362 W" in xml
+
+
+def test_sem_ftp_nao_ha_override():
+    root, xml = _root("VO2MAX", 62)
+    assert root.find("ftpOverride") is None
+    assert " W)" not in xml
+
+
+def test_volta_a_calma_na_zona_do_proprio_trecho():
+    """Treino narrado numa frase só, ligada por "+": a volta à calma em Z1 saía
+    em Z2 — a zona do aquecimento ("até Z2"), a primeira da frase."""
+    desc = ("Aquecimento de 20 min progressivo até Z2 + 4 blocos de 4 min em VO2max (Z5) "
+            "com 4 min de recuperação em Z1 entre eles + Volta à calma de 18 min em Z1.")
+    root, _ = _root("VO2MAX", 90, descricao=desc)
+    w = root.find("workout")
+    assert w.find("Warmup").get("PowerHigh") == "0.655"   # meio da Z2
+    assert w.find("Cooldown").get("PowerLow") == "0.5"     # meio da Z1
+

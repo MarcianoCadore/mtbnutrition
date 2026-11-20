@@ -858,9 +858,10 @@ async def erg_treino_agendado(request: Request, semana_inicio: str, data: str):
 
 
 # ── .zwo (Zwift Workout): padrão dos apps de trainer. Potência RELATIVA ao FTP,
-#    então NÃO exige FTP salvo — cada usuário baixa o seu próprio arquivo. ────────
+#    então NÃO exige FTP salvo — cada usuário baixa o seu próprio arquivo. Com FTP
+#    salvo, ele vai no arquivo (ftpOverride + watts nos avisos). ────────────────
 
-def _zwo_do_treino(treino: dict) -> str | None:
+def _zwo_do_treino(treino: dict, ftp: int | None = None) -> str | None:
     """Gera o .zwo a partir de um dict de treino (tipo/nome/descrição)."""
     from app.services.zwo_service import build_zwo_xml
     return build_zwo_xml(
@@ -868,6 +869,7 @@ def _zwo_do_treino(treino: dict) -> str | None:
         treino.get("duracao_min") or 60,
         nome=treino.get("nome") or treino["tipo"],
         descricao=treino.get("descricao"),
+        ftp=ftp,
     )
 
 
@@ -876,8 +878,10 @@ async def zwo_treino(request: Request, tipo: str, duracao_min: int = 60, nome: s
     """Exporta o treino `tipo`/`duracao_min` em .zwo (Zwift Workout). Potência em
     fração do FTP — funciona para qualquer atleta, com ou sem FTP configurado."""
     from app.services.zwo_service import build_zwo_xml
+    from app.services.config_service import get_ftp
 
-    xml = build_zwo_xml(tipo, duracao_min, nome=nome)
+    ftp, _ = await get_ftp(request.state.user_id)
+    xml = build_zwo_xml(tipo, duracao_min, nome=nome, ftp=ftp)
     if xml is None:
         raise HTTPException(status_code=404, detail=f"Tipo de treino sem estrutura: {tipo}")
     return _resposta_download(xml, nome or tipo, "zwo")
@@ -887,8 +891,11 @@ async def zwo_treino(request: Request, tipo: str, duracao_min: int = 60, nome: s
 async def zwo_treino_agendado(request: Request, semana_inicio: str, data: str):
     """.zwo do treino agendado numa data (tipo/nome/duração/descrição/cadência reais
     do dia), escopado ao usuário autenticado — cada um baixa o seu próprio arquivo."""
+    from app.services.config_service import get_ftp
+
     treino = await _treino_do_dia(request.state.user_id, semana_inicio, data)
-    xml = _zwo_do_treino(treino)
+    ftp, _ = await get_ftp(request.state.user_id)
+    xml = _zwo_do_treino(treino, ftp)
     if xml is None:
         raise HTTPException(status_code=404, detail=f"Tipo de treino sem estrutura: {treino['tipo']}")
     return _resposta_download(xml, treino.get("nome") or treino["tipo"], "zwo")

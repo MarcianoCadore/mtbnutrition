@@ -190,6 +190,7 @@ def limpar_rotulo_tipo_descricao(txt: str | None) -> str | None:
 
 
 _MARCADOR_LEGENDA = "🎯 Alvo"
+_MARCADOR_WATTS = "⚡ Com medidor (Watts)"
 
 # Nível do atleta na academia — define a carga de ENTRADA da prescrição. Sem
 # isto a IA chuta o peso, e "agachamento 50 kg" para quem nunca pisou numa
@@ -357,7 +358,7 @@ def _legenda_alvos(zonas_fc: list[dict], zonas_watts: list[dict] | None) -> str:
     if zonas_watts:
         pw = " · ".join(f"Zona {z['zona']} {_fmt_faixa(z)}" for z in zonas_watts if int(z["zona"]) <= 5)
         if pw:
-            linhas.append(f"⚡ Com medidor (Watts): {pw} W")
+            linhas.append(f"{_MARCADOR_WATTS}: {pw} W")
     return "\n".join(linhas)
 
 
@@ -376,6 +377,58 @@ def _anexar_legenda_alvos(
         if _MARCADOR_LEGENDA in desc:
             continue
         t["descricao"] = f"{desc}\n\n{legenda}" if desc else legenda
+
+
+def _trocar_legenda(desc: str, legenda: str) -> str:
+    """Troca a legenda de alvos já anexada pela `legenda` nova, no mesmo lugar.
+
+    Sem legenda na descrição não anexa nada: quem decide onde ela entra é a
+    geração da semana, não uma troca de FTP.
+    """
+    linhas = desc.split("\n")
+    velhas = [i for i, l in enumerate(linhas)
+              if l.lstrip().startswith((_MARCADOR_LEGENDA, _MARCADOR_WATTS))]
+    if not velhas:
+        return desc
+    resto = [l for i, l in enumerate(linhas) if i not in set(velhas)]
+    resto[velhas[0]:velhas[0]] = legenda.split("\n") if legenda else []
+    return "\n".join(resto).rstrip()
+
+
+async def atualizar_legenda_futura(user_id: str) -> int:
+    """Reescreve a legenda de alvos dos treinos que ainda vão acontecer.
+
+    A legenda é gravada na descrição quando a semana é montada. Sem isto, um FTP
+    novo mudava o watt no relógio e no .zwo, mas o card do dia continuava
+    mostrando as faixas do FTP antigo. Treino já feito fica como foi prescrito.
+
+    A escrita é condicionada à descrição lida: se o chat ou o portal mexeram no
+    dia entre a leitura e a escrita, aquele dia fica para a próxima troca.
+    Devolve quantos treinos mudaram.
+    """
+    from app.services.config_service import get_zonas, get_zonas_potencia
+
+    zonas_fc = (await get_zonas(user_id)).get("zonas") or []
+    zonas_pot = ((await get_zonas_potencia(user_id)) or {}).get("zonas")
+    legenda = _legenda_alvos(zonas_fc, zonas_pot)
+    hoje = hoje_local().isoformat()
+
+    db = get_db()
+    trocados = 0
+    async for doc in db.semanas.find({"user_id": str(user_id), "treinos.data": {"$gte": hoje}}):
+        for i, t in enumerate(doc.get("treinos") or []):
+            if (t.get("data") or "") < hoje or t.get("resultado"):
+                continue
+            desc = t.get("descricao") or ""
+            nova = _trocar_legenda(desc, legenda)
+            if nova == desc:
+                continue
+            r = await db.semanas.update_one(
+                {"_id": doc["_id"], f"treinos.{i}.descricao": desc},
+                {"$set": {f"treinos.{i}.descricao": nova}},
+            )
+            trocados += r.modified_count
+    return trocados
 
 
 _INSTRUCOES_OBJETIVO = {

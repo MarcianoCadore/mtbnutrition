@@ -110,3 +110,24 @@ class TestClassificacaoNaoQuebra:
             assert depois == antes, (
                 f"legenda mudou classificação: {antes} → {depois} em {desc!r}"
             )
+
+
+class TestTrocaDaLegenda:
+    """FTP novo troca a legenda já gravada no lugar, sem duplicar."""
+
+    def test_troca_no_mesmo_lugar(self):
+        velha = p._legenda_alvos(FC_ALDEROSSI, WATTS)
+        nova = p._legenda_alvos(FC_ALDEROSSI, [dict(z, min=z["min"] + 10) for z in WATTS])
+        desc = "Base aeróbica Z2.\n\n" + velha
+        trocada = p._trocar_legenda(desc, nova)
+        assert trocada == "Base aeróbica Z2.\n\n" + nova
+        assert trocada.count("🎯 Alvo") == 1 and trocada.count("⚡ Com medidor") == 1
+
+    def test_primeiro_ftp_ganha_a_linha_de_watts(self):
+        desc = "Base aeróbica Z2.\n\n" + p._legenda_alvos(FC_ALDEROSSI, None)
+        trocada = p._trocar_legenda(desc, p._legenda_alvos(FC_ALDEROSSI, WATTS))
+        assert "⚡ Com medidor (Watts): Zona 1 <165 · Zona 2 168-225" in trocada
+
+    def test_sem_legenda_nao_anexa(self):
+        assert p._trocar_legenda("Academia: agachamento.", "🎯 Alvo — x") == "Academia: agachamento."
+

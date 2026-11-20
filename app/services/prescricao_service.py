@@ -122,6 +122,27 @@ def _primeira_zona(trecho: str) -> int | None:
     return z[0] if z else None
 
 
+# Fronteira entre trechos de uma mesma frase: "Aquecimento até Z2 + 4×4 min Z5 +
+# Volta à calma em Z1". A vírgula não separa: "15 min de aquecimento em giro
+# fácil, subindo de Z1 para Z2" é um trecho só.
+_TRECHO_SEP = re.compile(r"\+")
+
+
+def _zona_do_trecho(frase: str, ini: int, fim: int) -> int | None:
+    """Zona citada no trecho da ponta, não na frase inteira.
+
+    A IA costuma narrar o treino numa frase só, ligada por "+". Pegar a primeira
+    zona da frase dava à volta à calma em Z1 a zona do aquecimento ("até Z2") —
+    e o .zwo, o gráfico e o relógio fechavam o treino em Z2.
+    """
+    seps = [m.start() for m in _TRECHO_SEP.finditer(frase)]
+    a = max((s + 1 for s in seps if s < ini), default=0)
+    b = min((s for s in seps if s >= fim), default=len(frase))
+    # Primeiro o que vem depois do começo da ponta ("Volta à calma de 18 min em Z1"),
+    # depois o que vem antes dela no mesmo trecho ("Z1 nos 10 min finais").
+    return _primeira_zona(frase[ini:b]) or _primeira_zona(frase[a:ini])
+
+
 def _ponta(frases: list[str], palavras: str) -> tuple[int | None, int | None]:
     """(duração, zona) do aquecimento ou da volta à calma, procurados nos dois
     sentidos: "15 min aquecimento" e "Aquecimento: 10 min"."""
@@ -135,7 +156,7 @@ def _ponta(frases: list[str], palavras: str) -> tuple[int | None, int | None]:
             segundos = _segundos(m.group(1), m.group("unid"))
             if not (_PONTA_MIN_S <= segundos <= _PONTA_MAX_S):
                 continue
-            return segundos, _primeira_zona(frase)
+            return segundos, _zona_do_trecho(frase, m.start(), m.end())
     return None, None
 
 

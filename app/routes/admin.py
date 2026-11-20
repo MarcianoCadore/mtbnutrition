@@ -94,6 +94,8 @@ _HTML = """<!DOCTYPE html>
     .btn-sm:disabled { opacity:.45; cursor:not-allowed; }
     .sel-limite { border:1.5px solid var(--border); border-radius:8px; padding:5px 8px; font-size:.78rem; font-weight:600; color:var(--text); background:#fff; cursor:pointer; }
     .sel-limite:disabled { opacity:.45; cursor:not-allowed; }
+    .inp-ftp { width:78px; border:1.5px solid var(--border); border-radius:8px; padding:5px 8px; font-size:.78rem; font-weight:600; color:var(--text); text-align:right; }
+    .ftp-un { font-size:.78rem; color:var(--muted); }
 
     .toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#1a1a2e; color:#fff; padding:10px 22px; border-radius:10px; font-size:.88rem; opacity:0; pointer-events:none; transition:opacity .3s; z-index:9999; white-space:nowrap; }
     .toast.show { opacity:1; }
@@ -114,7 +116,7 @@ _HTML = """<!DOCTYPE html>
 </nav>
 <main>
   <h1>Administração</h1>
-  <p class="sub-title">Gerencie pagamento, acesso e chat por usuário.</p>
+  <p class="sub-title">Gerencie pagamento, acesso, chat e FTP por usuário.</p>
 
   <div id="pending-banner" class="pending-banner"></div>
   <div class="stats" id="stats"></div>
@@ -250,6 +252,13 @@ function renderCard(u) {
         <span class="user-row-label">Perguntas</span>
         <div style="display:flex;align-items:center;gap:8px">${selLimite}</div>
       </div>
+      <div class="user-row">
+        <span class="user-row-label">FTP</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <input type="number" class="inp-ftp" id="ftp-${u.id}" min="50" max="700" step="1" value="${u.ftp || ''}" placeholder="—"><span class="ftp-un">W</span>
+          <button class="btn-sm btn-habilitar" id="bf-${u.id}" onclick="setFTP('${u.id}')">Salvar</button>
+        </div>
+      </div>
     </div>
   </div>`;
 }
@@ -359,6 +368,26 @@ async function setLimite(id, valor, sel) {
   } else { showToast('Erro ao salvar limite.'); }
 }
 
+async function setFTP(id) {
+  const inp = document.getElementById('ftp-' + id);
+  const btn = document.getElementById('bf-' + id);
+  const ftp = parseInt(inp.value, 10);
+  if (!(ftp >= 50 && ftp <= 700)) { showToast('FTP entre 50 e 700 W.'); return; }
+  btn.disabled = true;
+  const res = await fetch('/admin/ftp', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({user_id: id, ftp})
+  });
+  btn.disabled = false;
+  if (res.ok) {
+    USERS.find(x => x.id === id).ftp = ftp;
+    showToast(`FTP ${ftp} W salvo. Reenvie a semana ao Garmin.`);
+  } else {
+    const d = await res.json().catch(() => ({}));
+    showToast(d.erro || 'Erro ao salvar FTP.');
+  }
+}
+
 function brl(v) { return 'R$ ' + Number(v).toFixed(2).replace('.', ','); }
 
 async function carregarCusto() {
@@ -456,6 +485,7 @@ async def admin_page(request: Request):
         {
             "login": 1, "nome": 1, "telefone": 1, "telefone_verificado": 1,
             "features": 1, "criado_em": 1, "pagamento_confirmado": 1, "assinatura": 1,
+            "ftp": 1,
         },
     )
     usuarios = await cursor.to_list(length=None)
@@ -482,6 +512,7 @@ async def admin_page(request: Request):
             "assinatura": _ass(u),
             "admin": u.get("login") == _ADMIN_LOGIN,
             "features": u.get("features", {}),
+            "ftp": u.get("ftp"),
             "criado_em": u["criado_em"].strftime("%d/%m/%Y %H:%M") if u.get("criado_em") else "",
         }
         for u in usuarios
@@ -705,3 +736,36 @@ async def chat_limite(request: Request):
     else:
         await db.users.update_one({"_id": oid}, {"$set": {"features.chat_limite_semana": limite}})
     return JSONResponse({"ok": True, "limite": limite})
+
+
+@router.post("/ftp")
+async def definir_ftp(request: Request):
+    """FTP informado pelo admin. Passa pelo mesmo `salvar_ftp` da tela de zonas:
+    recalcula as zonas, preserva o alvo escolhido para o relógio e atualiza a
+    legenda dos treinos que ainda vão acontecer. Pode baixar o FTP — o "só sobe"
+    vale para a estimativa automática, não para quem informa o número."""
+    admin = await _require_admin(request)
+    if not admin:
+        return JSONResponse({"erro": "Acesso negado."}, status_code=403)
+
+    body = await request.json()
+    user_id = body.get("user_id")
+    ftp = body.get("ftp")
+
+    if not user_id or isinstance(ftp, bool) or not isinstance(ftp, int):
+        return JSONResponse({"erro": "Parâmetros inválidos."}, status_code=400)
+
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return JSONResponse({"erro": "user_id inválido."}, status_code=400)
+
+    if not await get_db().users.find_one({"_id": oid}, {"_id": 1}):
+        return JSONResponse({"erro": "Usuário não encontrado."}, status_code=404)
+
+    from app.services.config_service import salvar_ftp
+    try:
+        r = await salvar_ftp(user_id, ftp, origem="admin")
+    except ValueError as exc:
+        return JSONResponse({"erro": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, "ftp": r["ftp"]})

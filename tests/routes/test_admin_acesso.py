@@ -35,6 +35,7 @@ class TestSomenteOAdmin:
         ("/admin/toggle-chat",      {"ativo": True}),
         ("/admin/assinatura",       {"acao": "renovar"}),
         ("/admin/chat-limite",      {"limite": 50}),
+        ("/admin/ftp",              {"ftp": 320}),
     ])
     def test_api_do_painel_bloqueia_quem_nao_e_admin(self, client, fake_db, run, rota, payload):
         """A URL é adivinhável — a defesa tem que estar na rota, não na tela."""
@@ -66,3 +67,57 @@ class TestAssinaturaDoAdmin:
                    json={"user_id": str(alvo["_id"]), "acao": "expirar"})
         assert r.status_code == 400
         assert "permanente" in r.json()["erro"]
+
+
+class TestFTPPeloPainel:
+    """O admin informa o FTP do atleta e os treinos passam a sair por ele."""
+
+    def _semana(self, run, fake_db, uid):
+        from datetime import timedelta
+        from app.utils import hoje_local
+        hoje = hoje_local()
+        legenda = ("🎯 Alvo — Sem medidor (FC): Zona 1 <134 bpm\n"
+                   "⚡ Com medidor (Watts): Zona 1 <165 · Zona 2 168-225 W")
+        dia = lambda d: (hoje + timedelta(days=d)).isoformat()
+        run(fake_db.semanas.insert_one({"user_id": uid, "semana_inicio": dia(-1), "treinos": [
+            {"data": dia(-1), "tipo": "VO2MAX", "descricao": "4×4 min Z5.\n\n" + legenda},
+            {"data": dia(1), "tipo": "Z2_LONGO", "descricao": "Base aeróbica Z2.\n\n" + legenda},
+            {"data": dia(2), "tipo": "TEMPO", "descricao": "2×15 min Z3.\n\n" + legenda,
+             "resultado": {"origem": "garmin"}},
+        ]}))
+
+    def test_admin_salva_e_a_legenda_dos_proximos_treinos_acompanha(self, client, fake_db, run):
+        c, _ = _login(client, fake_db, run, "marciano")
+        oid = ObjectId()
+        run(fake_db.users.insert_one({"_id": oid, "login": "atleta", "ftp": 300}))
+        self._semana(run, fake_db, str(oid))
+
+        r = c.post("/admin/ftp", json={"user_id": str(oid), "ftp": 320})
+        assert r.status_code == 200 and r.json()["ftp"] == 320
+
+        u = run(fake_db.users.find_one({"_id": oid}))
+        assert u["ftp"] == 320 and u["ftp_origem"] == "admin"
+
+        ontem, amanha, feito = run(fake_db.semanas.find_one({"user_id": str(oid)}))["treinos"]
+        # Z2 = 56-75% de 320
+        assert "Zona 2 179-240 ·" in amanha["descricao"]
+        assert amanha["descricao"].count("⚡ Com medidor") == 1
+        assert amanha["descricao"].startswith("Base aeróbica Z2.")
+        # o que já passou ou já foi feito fica como foi prescrito
+        assert "Zona 2 168-225 W" in ontem["descricao"]
+        assert "Zona 2 168-225 W" in feito["descricao"]
+
+    def test_mostra_o_ftp_atual_no_cartao(self, client, fake_db, run):
+        c, _ = _login(client, fake_db, run, "marciano")
+        run(fake_db.users.insert_one({"_id": ObjectId(), "login": "atleta", "ftp": 287}))
+        assert '"ftp": 287' in c.get("/admin").text
+
+    @pytest.mark.parametrize("ftp", [20, 900, "320", True])
+    def test_valor_fora_da_faixa_e_recusado(self, client, fake_db, run, ftp):
+        c, _ = _login(client, fake_db, run, "marciano")
+        oid = ObjectId()
+        run(fake_db.users.insert_one({"_id": oid, "login": "atleta", "ftp": 300}))
+        r = c.post("/admin/ftp", json={"user_id": str(oid), "ftp": ftp})
+        assert r.status_code == 400
+        assert run(fake_db.users.find_one({"_id": oid}))["ftp"] == 300
+
