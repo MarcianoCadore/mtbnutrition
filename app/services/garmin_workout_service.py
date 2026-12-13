@@ -479,21 +479,18 @@ def _vo2max(duracao_min: int = 62) -> tuple[list, int]:
     return _intervalado(duracao_min, **_MOLDES_INTERVALADO["VO2MAX"])
 
 
-def _teste_ftp(duracao_min: int = 57) -> tuple[list, int]:
-    """Protocolo completo de teste FTP de 20min.
+def _teste_ftp(duracao_min: int = 55) -> tuple[list, int]:
+    """Teste de FTP de 20 min (protocolo clássico de Coggan).
 
-    O protocolo (progressivo + acelerações + teste) é fixo — é o que dá o número.
-    A duração pedida só alonga/encurta as pontas e, se sobrar, uma rodagem Z2 depois
-    do teste.
+    Aquecimento 10 min Z2 → 3×(1 min Z5 + 1 min Z1) → 3 min Z1 → 20 min de
+    esforço máximo sustentável → volta à calma 15 min Z1. Potência média dos
+    20 min × 0,95 = FTP.
+
+    O miolo (acelerações + teste) é fixo — é ele que dá o número. A duração
+    pedida só alonga/encurta as pontas e, se sobrar, uma rodagem Z2 depois do
+    teste.
     """
-    # Aquecimento Z1 — 10min
-    # Progressivo Z3 — 5min
-    # 3x (30seg Z5 + 1min Z1 recuperação)
-    # Pré-teste Z1 — 2min suave
-    # TESTE FTP Z4 — 20min potência máxima sustentável
-    # (rodagem Z2 — só se a duração pedida pedir mais tempo)
-    # Desaquecimento Z1 — 15min
-    protocolo_s = 300 + 3 * (30 + 60) + 120 + 1200
+    protocolo_s = 3 * (60 + 60) + 180 + 1200
     total = _total_s(duracao_min)
     aq, vc = _encolher_pontas(total, 600, 900, protocolo_s)
     sobra = max(0, total - aq - vc - protocolo_s)
@@ -502,18 +499,17 @@ def _teste_ftp(duracao_min: int = 57) -> tuple[list, int]:
         sobra = 0
 
     inner_acel = [
-        create_interval_step(30, step_order=1, target_type=_hz(5)),
+        create_interval_step(60, step_order=1, target_type=_hz(5)),
         create_recovery_step(60, step_order=2, target_type=_hz(1)),
     ]
     steps = [
-        create_warmup_step(aq, step_order=1, target_type=_hz(1)),          # aquecimento Z1
-        create_interval_step(300, step_order=2, target_type=_hz(3)),       # 5min Z3 progressivo
-        create_repeat_group(3, inner_acel, step_order=3),                  # 3x aceleração
-        create_interval_step(120, step_order=4, target_type=_hz(1)),       # 2min Z1 pré-teste
-        create_interval_step(1200, step_order=5, target_type=_hz(4)),      # 20min TESTE FTP Z4
+        create_warmup_step(aq, step_order=1, target_type=_hz(2)),          # aquecimento Z2
+        create_repeat_group(3, inner_acel, step_order=2),                  # 3× 1 min Z5 / 1 min Z1
+        create_interval_step(180, step_order=3, target_type=_hz(1)),       # 3 min Z1 pré-teste
+        create_interval_step(1200, step_order=4, target_type=_hz(4)),      # 20 min TESTE FTP
     ]
     if sobra:
-        steps.append(create_interval_step(sobra, step_order=6, target_type=_hz(2)))
+        steps.append(create_interval_step(sobra, step_order=5, target_type=_hz(2)))
     steps.append(create_cooldown_step(vc, step_order=len(steps) + 1, target_type=_hz(1)))
     return steps, aq + protocolo_s + sobra + vc
 
@@ -538,7 +534,7 @@ _DESCRICOES_PADRAO = {
     "FORCA":       "4x6 min em Z3 com cadência baixa (50-60 rpm). 4 min recuperação Z2 entre blocos.",
     "TIROS":       "8x30s em Z5 com 3.5 min recuperação Z1. Sprints máximos.",
     "VO2MAX":      "4x4 min em Z5 com 4 min recuperação Z2. Esforço VO2max sustentado.",
-    "TESTE_FTP":   "TESTE FTP — 20min esforço máximo sustentável. Potência média × 0.95 = novo FTP. Não exploda no início!",
+    "TESTE_FTP":   "Teste de FTP de 20 min — esforço máximo sustentável. Potência média × 0,95 = novo FTP. Não exploda nos primeiros 3 min!",
 }
 
 

@@ -101,7 +101,17 @@ _DESCRICAO_PADRAO = {
     "VO2MAX":      "4x4 min Z5 com 4 min recuperação Z2.",
     "RECUPERACAO": "Pedal leve Z1. Recuperação ativa.",
     "DESCANSO":    "",
-    "TESTE_FTP":   "TESTE FTP (20min): esforço máximo sustentável. Potência média × 0.95 = novo FTP. Não exploda no início! Aquecimento: 10min Z1 → 5min Z3 progressivo → 3×(30s Z5 + 1min Z1) → 2min Z1. Desaquecimento: 15min Z1.",
+    # Abre com "Teste de FTP" sem separador logo depois: é o que o classificador
+    # (ai_service._ABRE_COM_TESTE_FTP) reconhece, e um "Teste de FTP:" seria
+    # cortado como rótulo de tipo por limpar_rotulo_tipo_descricao.
+    "TESTE_FTP":   (
+        "Teste de FTP de 20 min (protocolo de Coggan). 10 min de aquecimento leve em Z2. "
+        "Depois, 3 × 1 min forte em Z5 com 1 min leve em Z1 entre eles, e 3 min de giro "
+        "leve em Z1. Teste: 20 min no máximo esforço sustentável, constante do início ao "
+        "fim — não exploda nos primeiros 3 min; cruze os 20 min sem conseguir manter "
+        "aquele ritmo nem por mais 30 s. 15 min de volta à calma em Z1. Potência média "
+        "dos 20 min × 0,95 = novo FTP."
+    ),
 }
 
 # Parênteses citando bpm no texto: "(113-132 bpm)", "(>177 bpm)", "(109-139 bpm, ...)".

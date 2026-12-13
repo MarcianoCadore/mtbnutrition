@@ -117,7 +117,9 @@ async def get_semana(request: Request, semana_inicio: str):
         if t.get("descricao"):
             t["descricao"] = limpar_descricao_planejada(t["descricao"])
             td = tipo_definitivo(t["descricao"])
-            if td and td != t.get("tipo"):
+            # TESTE_FTP salvo fica: o "3×1 min em Z5" do aquecimento do teste leria
+            # como VO2máx e o badge esconderia o teste.
+            if td and td != t.get("tipo") and t.get("tipo") != "TESTE_FTP":
                 t["tipo"] = td
         t["tss_planejado"] = tss_planejado(t.get("tipo"), t.get("duracao_min"))
     base["proxima_semana_gerada"] = bool(proxima_existe)
@@ -252,6 +254,11 @@ async def _reclassificar_impl(user_id: str, semana_inicio: str) -> dict:
         # ter duração. O atleta ficava com um card de Tempo que nunca chegava no
         # relógio. (Reportado em 2026-08-23, semana de 24/08.)
         if t.get("tipo") == "DESCANSO":
+            continue
+        # Teste de FTP é decisão do treinador e tem protocolo fixo: a descrição
+        # cita "FTP", "Z4", "máximo" e as acelerações em Z5 do aquecimento, e o
+        # scorer o trocava por TEMPO/TIROS a cada envio pro Garmin.
+        if t.get("tipo") == "TESTE_FTP":
             continue
         if not t.get("duracao_min"):
             # Sem duração E sem workout no Garmin o dia não pode ser sessão de
@@ -1183,7 +1190,7 @@ async def criar_treino_ftp(request: Request, body: CriarFTPBody):
     """Cria (ou recria) o treino TESTE_FTP no Garmin para a data informada.
 
     Busca qualquer workout já agendado nessa data, remove e faz upload do protocolo
-    correto de FTP (10min Z1 → 5min Z3 → 3x aceleração → 2min Z1 → 20min FTP → 15min Z1).
+    de FTP (10min Z2 → 3×(1min Z5 + 1min Z1) → 3min Z1 → 20min FTP → 15min Z1).
     Salva referência na semana do banco (upsert).
     """
     from app.services.garmin_workout_service import upload_e_agendar
@@ -1198,12 +1205,8 @@ async def criar_treino_ftp(request: Request, body: CriarFTPBody):
 
     # O cleanup de workouts existentes na data é feito dentro de upload_e_agendar.
 
-    descricao = (
-        "TESTE FTP (20min): esforço máximo sustentável. "
-        "Potência média dos 20min × 0.95 = novo FTP. Não exploda no início! "
-        "Aquecimento: 10min Z1 → 5min Z3 progressivo → 3×(30s Z5 + 1min Z1) → 2min Z1. "
-        "Desaquecimento: 15min Z1."
-    )
+    from app.services.plano_semana_service import _DESCRICAO_PADRAO
+    descricao = _DESCRICAO_PADRAO["TESTE_FTP"]
     nome = f"TESTE FTP — {data_iso}"
     gid = await upload_e_agendar(
         user_id=user_id,

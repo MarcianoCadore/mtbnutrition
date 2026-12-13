@@ -697,8 +697,8 @@ const ESPEC_TREINO = {
     dica: 'Bem leve mesmo. Se a FC subir, reduza o ritmo. É descanso, não treino.',
   },
   TESTE_FTP: {
-    obj: 'Teste de FTP (Functional Threshold Power). Mede a potência máxima que você sustenta por ~1h. Resultado × 0,95 = novo FTP.',
-    dica: 'Saída CONTROLADA nos primeiros 3 min. Aumente gradualmente. Pedal leve em Z1 durante os 3 min de desaquecimento ao final.',
+    obj: 'Teste de FTP (Functional Threshold Power). Mede a potência máxima que você sustenta por ~1h. Potência média dos 20 min × 0,95 = novo FTP.',
+    dica: 'Saída CONTROLADA nos primeiros 3 min e ritmo constante até o fim: cruze os 20 min sem conseguir manter aquele ritmo nem por mais 30 s. Volta à calma leve em Z1.',
   },
 };
 

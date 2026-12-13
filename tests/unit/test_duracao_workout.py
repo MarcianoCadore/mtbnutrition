@@ -19,9 +19,9 @@ from app.services.garmin_workout_service import (
 )
 
 TIPOS = list(_BUILDERS)
-# Abaixo de ~42 min o protocolo fixo do teste de FTP (20 min de teste +
-# acelerações + pontas mínimas) não cabe — é o único piso legítimo.
-PISO_TESTE_FTP = 42
+# Abaixo de 39 min o protocolo fixo do teste de FTP (3×1 min + 3 min + 20 min de
+# teste + pontas mínimas de 5 min) não cabe — é o único piso legítimo.
+PISO_TESTE_FTP = 39
 
 
 @pytest.mark.parametrize("tipo", TIPOS)

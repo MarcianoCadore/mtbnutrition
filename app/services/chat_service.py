@@ -44,7 +44,10 @@ _TOOLS = [
             "VO2MAX (esforços VO2max), TEMPO (limiar), "
             "FORCA (força específica NA BIKE — cadência baixa, marcha pesada), "
             "ACADEMIA (musculação no ginásio — agachamento, supino, remada, etc.), "
-            "RECUPERACAO (pedalada leve), DESCANSO (sem treino). "
+            "RECUPERACAO (pedalada leve), DESCANSO (sem treino), "
+            "TESTE_FTP (teste de FTP de 20 min — o app monta o protocolo: aquecimento com "
+            "acelerações, 20 min de esforço máximo sustentável e volta à calma). "
+            "Pedido de teste de FTP é SEMPRE TESTE_FTP, nunca TIROS nem TEMPO. "
             "Use FORCA para treino de força na bike. Use ACADEMIA para musculação no ginásio. "
             "Só use para COLOCAR um treino diferente no dia: para mudar a duração ou o texto "
             "de um treino que já existe, use ajustar_treino — esta ferramenta apaga o tipo, "
@@ -59,7 +62,7 @@ _TOOLS = [
                 },
                 "tipo": {
                     "type": "string",
-                    "enum": ["Z2_LONGO", "TIROS", "VO2MAX", "TEMPO", "FORCA", "ACADEMIA", "RECUPERACAO", "DESCANSO"],
+                    "enum": ["Z2_LONGO", "TIROS", "VO2MAX", "TEMPO", "FORCA", "ACADEMIA", "RECUPERACAO", "DESCANSO", "TESTE_FTP"],
                     "description": "Tipo do treino.",
                 },
                 "duracao_min": {

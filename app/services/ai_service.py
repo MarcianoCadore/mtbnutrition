@@ -79,7 +79,7 @@ Responda APENAS em JSON válido, sem markdown, sem texto extra:
   ]
 }}"""
 
-_TIPOS_VALIDOS = {"Z2_LONGO", "TIROS", "VO2MAX", "TEMPO", "FORCA", "ACADEMIA", "RECUPERACAO", "DESCANSO"}
+_TIPOS_VALIDOS = {"Z2_LONGO", "TIROS", "VO2MAX", "TEMPO", "FORCA", "ACADEMIA", "RECUPERACAO", "DESCANSO", "TESTE_FTP"}
 
 # Palavras-chave por tipo de treino (regex, case-insensitive).
 # Classificador determinístico — não depende da API de IA.
@@ -173,6 +173,16 @@ _SERIE_FORCA = re.compile(
     re.IGNORECASE)
 
 
+# Teste de FTP: o texto ABRE anunciando o teste — o nome do workout do app
+# ("TESTE FTP — 2026-12-14") e a prescrição ("Teste de FTP de 20 min…"). Só o
+# começo conta: um dia de recuperação que cita "ontem foi o teste de FTP" no meio
+# da frase continua recuperação. Sem isto o "FTP"/"Z4"/"máximo" do protocolo
+# rendia TEMPO ou TIROS no scorer, e o teste de 14/12/2026 chegou ao card como
+# Tiros (o "3×1 min em Z5" do aquecimento ainda daria VO2MAX pela série).
+_ABRE_COM_TESTE_FTP = re.compile(
+    r"^\W*(?:teste[\s_]*(?:de\s+)?ftp|ftp[\s_]*test)\b", re.IGNORECASE)
+
+
 def _sem_aberturas_curtas(texto: str) -> str:
     """Remove as aberturas de segundos em Z3/Z4 antes de pontuar por palavras.
 
@@ -195,11 +205,14 @@ def tipo_definitivo(*textos: str | None) -> str | None:
     treino. Retorna None quando não há série clara — aí o scorer decide.
 
     Z5 é avaliado primeiro: numa sessão com blocos de Z5 E de Z3, quem define o
-    dia é o estímulo mais duro.
+    dia é o estímulo mais duro. Antes de tudo, o texto que abre com "Teste de
+    FTP" é o teste — as acelerações do aquecimento não são a sessão.
     """
     for texto in textos:
         if not texto:
             continue
+        if _ABRE_COM_TESTE_FTP.match(texto):
+            return "TESTE_FTP"
         # Texto cru: `_limpar_datas` lê "50-58 rpm" como dia-mês e apaga a cadência.
         if _SERIE_FORCA.search(texto):
             return "FORCA"
@@ -340,6 +353,7 @@ TEMPO - esforço moderado-alto contínuo, Z3-Z4 (limiar, sweet spot)
 FORCA - força específica NA BIKE: cadência baixa (45-60rpm) em subida ou marcha pesada
 ACADEMIA - musculação/ginásio (agachamento, leg press, supino, remada, etc.)
 RECUPERACAO - sessão leve, Z1, recuperação ativa
+TESTE_FTP - teste de FTP: 20 min de esforço máximo sustentável após aquecimento
 DESCANSO - sem treino efetivo"""
 
     try:
