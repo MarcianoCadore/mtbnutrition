@@ -24,7 +24,7 @@ from __future__ import annotations
 from xml.sax.saxutils import escape, quoteattr
 
 from app.services.garmin_workout_service import preview_estrutura
-from app.services.config_service import faixa_util_pct
+from app.services.config_service import calc_zonas_potencia, faixa_util_pct
 
 ANTECIPACAO_PADRAO_S = 15
 
@@ -99,9 +99,22 @@ def build_zwo_xml(
     """Monta o .zwo (Zwift Workout) do treino. Retorna a string XML, ou None se o
     tipo não tiver estrutura. Potências relativas ao FTP — não exige FTP salvo;
     com `ftp`, grava o `<ftpOverride>` e os watts nos avisos."""
-    dados = preview_estrutura(tipo, duracao_min, descricao=descricao)
+    # Com FTP, as zonas vão junto só para a etapa que o atleta escreveu em watts
+    # (sem zona) cair na zona certa — os watts dela não passam por faixa nenhuma.
+    zonas_w = {z["zona"]: z for z in calc_zonas_potencia(ftp)} if ftp else None
+    dados = preview_estrutura(tipo, duracao_min, zonas_watts=zonas_w, descricao=descricao)
     if dados is None:
         return None
+
+    def _pcts(seg: dict) -> tuple[float, float, float]:
+        """(piso, alvo, teto) do bloco em fração do FTP: os watts escritos pelo
+        atleta quando há FTP para convertê-los, senão a faixa útil da zona."""
+        w = seg.get("watts_escritos")
+        if w and ftp:
+            lo, hi = w[0] / ftp, w[1] / ftp
+            return lo, (lo + hi) / 2, hi
+        piso, alvo = _ramp_pct(seg["zona"])
+        return piso, alvo, alvo
 
     segmentos = dados["segments"]
     nome = nome or tipo.replace("_", " ").title()
@@ -126,7 +139,7 @@ def build_zwo_xml(
         elif fase == "interval" and (zona or 0) >= 4:
             msg = _rotulo(fase, zona) + "!"
             if ftp:
-                msg += f" {round(_mid_pct(zona) * ftp)} W"
+                msg += f" {round(_pcts(seg)[1] * ftp)} W"
             eventos.append(
                 f'      <textevent timeoffset="1" message={quoteattr(msg)}/>'
             )
@@ -138,7 +151,7 @@ def build_zwo_xml(
             if prox["fase"] in ("warmup", "cooldown"):
                 msg = f"Em {antecipacao_s}s: {rot} ({_fmt_dur(pdur)})."
             else:
-                msg = f"Em {antecipacao_s}s: {rot} — {_fmt_dur(pdur)} a {_alvo(_mid_pct(prox['zona']), ftp)}."
+                msg = f"Em {antecipacao_s}s: {rot} — {_fmt_dur(pdur)} a {_alvo(_pcts(prox)[1], ftp)}."
             off = max(0, dur - antecipacao_s)
             eventos.append(f'      <textevent timeoffset="{off}" message={quoteattr(msg)}/>')
         else:
@@ -149,16 +162,19 @@ def build_zwo_xml(
         ev_xml = ("\n" + "\n".join(eventos) + "\n    ") if eventos else ""
 
         # ── elemento do bloco ───────────────────────────────────────────────────
+        piso, alvo, teto = _pcts(seg)
         if fase == "warmup":
-            piso, alvo = _ramp_pct(zona)
+            # Aquecimento escrito "180–210 W" sobe de 180 a 210; o da zona sobe
+            # do piso até o alvo do bloco fixo.
+            alvo = teto
             blocos.append(f'    <Warmup Duration="{dur}" PowerLow="{_num(piso)}" PowerHigh="{_num(alvo)}">{ev_xml}</Warmup>')
         elif fase == "cooldown":
             # Zwift/MyWhoosh leem PowerLow como o INÍCIO da rampa: na volta à calma
             # o valor MAIOR vem primeiro, senão o app faz o treino subir no fim.
-            piso, alvo = _ramp_pct(zona)
+            alvo = teto
             blocos.append(f'    <Cooldown Duration="{dur}" PowerLow="{_num(alvo)}" PowerHigh="{_num(piso)}">{ev_xml}</Cooldown>')
         else:
-            p = _num(_mid_pct(zona))
+            p = _num(alvo)
             blocos.append(f'    <SteadyState Duration="{dur}" Power="{p}">{ev_xml}</SteadyState>')
 
     return (

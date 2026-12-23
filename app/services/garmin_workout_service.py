@@ -11,7 +11,7 @@ import asyncio
 import logging
 from datetime import datetime
 
-from app.services.prescricao_service import parse_continuo, parse_prescricao
+from app.services.prescricao_service import parse_continuo, parse_etapas, parse_prescricao
 from garminconnect.workout import (
     CyclingWorkout,
     WorkoutSegment,
@@ -83,6 +83,12 @@ def _pw(zona_fc: int) -> int:
     return {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}.get(zona_fc, zona_fc)
 
 
+# Marcas internas do step (nunca vão ao Garmin — ver _limpar_marcas): a faixa de
+# watts escrita no texto e se a zona também estava escrita ou é só a da fase.
+_ATTR_WATTS = "wattsEscritos"
+_ATTR_ZONA_ESCRITA = "zonaEscrita"
+
+
 def _seg(steps: list) -> WorkoutSegment:
     return WorkoutSegment(segmentOrder=1, sportType=_CYCLING_SPORT, workoutSteps=steps)
 
@@ -116,6 +122,51 @@ def _alvo_fc(rng: dict | None, zona: int) -> tuple[dict, float | None, float | N
              "workoutTargetTypeKey": "heart.rate",
              "displayOrder": 1},
             float(rng["min"]), float(rng["max"]))
+
+
+def _watts_escritos(step) -> dict | None:
+    """Faixa de watts que o ATLETA escreveu para este step (ver _sequencia), ou None.
+    Quando existe, ela é o alvo — nunca a faixa da zona calculada do FTP."""
+    w = getattr(step, _ATTR_WATTS, None)
+    return {"min": w[0], "max": w[1]} if w else None
+
+
+def _zona_pelos_watts(w: dict, zonas_watts: dict | None) -> int | None:
+    """Zona (1-5) em que cai o meio da faixa escrita — dá a cor/altura da barra e o
+    alvo de FC do step quando o texto deu só os watts."""
+    if not zonas_watts:
+        return None
+    meio = (w["min"] + w["max"]) / 2
+    for z in range(1, 8):
+        rng = zonas_watts.get(z)
+        if rng and rng["min"] <= meio <= rng["max"]:
+            return min(z, 5)
+    return None
+
+
+def _zona_efetiva(step, zona: int, zonas_watts: dict | None) -> int:
+    w = _watts_escritos(step)
+    if w and not getattr(step, _ATTR_ZONA_ESCRITA, True):
+        return _zona_pelos_watts(w, zonas_watts) or zona
+    return zona
+
+
+def _limpar_marcas(steps: list) -> None:
+    """Tira as marcas internas antes do upload (o step aceita campo extra e o
+    mandaria ao Garmin)."""
+    for step in steps:
+        filhos = getattr(step, "workoutSteps", None)
+        if filhos:
+            _limpar_marcas(filhos)
+            continue
+        for campo in (_ATTR_WATTS, _ATTR_ZONA_ESCRITA):
+            if hasattr(step, campo):
+                delattr(step, campo)
+
+
+def _tem_watts_escritos(steps: list) -> bool:
+    return any(_tem_watts_escritos(f) if (f := getattr(s, "workoutSteps", None))
+               else _watts_escritos(s) is not None for s in steps)
 
 
 def _alvo_watts(rng: dict | None) -> tuple[dict, float, float] | None:
@@ -152,9 +203,13 @@ def _aplicar_alvos(steps: list, *, zonas_bpm: dict | None = None,
         if not zona:
             continue
         cadencia = _cadencia_do_step(step)
+        zona = _zona_efetiva(step, zona, zonas_watts)
 
         fc = _alvo_fc(zonas_bpm.get(zona) if zonas_bpm else None, zona)
-        watts = _alvo_watts(zonas_watts.get(_pw(zona)) if zonas_watts else None)
+        # Watts escritos pelo atleta valem como estão; a zona só preenche o que o
+        # texto não disse.
+        watts = _alvo_watts(_watts_escritos(step)
+                            or (zonas_watts.get(_pw(zona)) if zonas_watts else None))
 
         # sem FTP configurado não há alvo de watts: cai para FC seja qual for a preferência
         ordem = [watts, fc] if (primario == "watts" and watts) else [fc, watts]
@@ -600,9 +655,57 @@ def _params_continuo(tipo: str, descricao: str | None) -> dict | None:
     return params
 
 
+# Zona de cada fase quando a etapa escrita não diz — só desenha/alerta a FC até a
+# zona ser deduzida dos watts (_zona_efetiva), que é o que vale de verdade.
+_ZONA_DA_FASE = {"warmup": 2, "interval": 3, "recovery": 1, "cooldown": 1}
+_CRIAR_STEP = {"warmup": create_warmup_step, "interval": create_interval_step,
+               "recovery": create_recovery_step, "cooldown": create_cooldown_step}
+
+
+def _step_da_etapa(e: dict, ordem: int = 1):
+    zona = e["zona"] or _ZONA_DA_FASE[e["fase"]]
+    step = _CRIAR_STEP[e["fase"]](e["duracao_s"], step_order=ordem, target_type=_hz(zona))
+    if e.get("watts"):
+        setattr(step, _ATTR_WATTS, tuple(e["watts"]))
+        setattr(step, _ATTR_ZONA_ESCRITA, e["zona"] is not None)
+    _marcar_cadencia(step, e.get("cadencia"))
+    return step
+
+
+def _sequencia(etapas: list[dict]) -> tuple[list, int]:
+    """Steps na ordem exata em que o atleta escreveu o treino (parse_etapas), com
+    os watts dele. Não completa nada pelo molde: a sessão é o texto."""
+    steps: list = []
+    total = 0
+    for e in etapas:
+        if e["fase"] != "serie":
+            steps.append(_step_da_etapa(e))
+            total += e["duracao_s"]
+            continue
+        n, esf, rec = e["series"], e["esforco"], e["recuperacao"]
+        # Pausa só ENTRE os blocos: o grupo repete n-1 vezes e o último bloco sai
+        # sozinho, emendado na etapa seguinte. O Edge conta "2/3" no grupo.
+        repete = n - 1 if e["so_entre"] else n
+        if repete > 1:
+            steps.append(create_repeat_group(
+                repete, [_step_da_etapa(esf, 1), _step_da_etapa(rec, 2)], step_order=1))
+        elif repete == 1:
+            steps += [_step_da_etapa(esf), _step_da_etapa(rec)]
+        if e["so_entre"]:
+            steps.append(_step_da_etapa(esf))
+        total += n * esf["duracao_s"] + repete * rec["duracao_s"]
+    for ordem, step in enumerate(steps, start=1):
+        step.stepOrder = ordem
+    return steps, total
+
+
 def _estrutura(tipo: str, duracao_min: int, descricao: str | None = None) -> tuple[list, int] | None:
-    """(steps, total_s) do treino: a série descrita para o dia quando o texto a
-    traz, senão o molde do tipo. None se o tipo não tem estrutura."""
+    """(steps, total_s) do treino: as etapas escritas pelo atleta com os watts
+    dele; senão a série descrita para o dia; senão o molde do tipo. None se o
+    tipo não tem estrutura."""
+    etapas = parse_etapas(descricao, duracao_min)
+    if etapas:
+        return _sequencia(etapas)
     params = _params_da_prescricao(tipo, descricao)
     if params:
         return _intervalado(duracao_min, **params)
@@ -638,9 +741,10 @@ def build_cycling_workout(
         return None
 
     steps, total_s = estrutura
-    if zonas_bpm or zonas_watts:
+    if zonas_bpm or zonas_watts or _tem_watts_escritos(steps):
         _aplicar_alvos(steps, zonas_bpm=zonas_bpm, zonas_watts=zonas_watts,
                        primario=primario)
+    _limpar_marcas(steps)
     return CyclingWorkout(
         workoutName=nome,
         estimatedDurationInSecs=total_s,
@@ -704,7 +808,14 @@ def preview_estrutura(
             fase = ((getattr(step, "stepType", None) or {}).get("stepTypeKey")) or "interval"
             zona = (getattr(step, "targetType", None) or {}).get("targetValue")
             duracao_s = int(getattr(step, "endConditionValue", 0) or 0)
+            escritos = _watts_escritos(step)
+            if zona:
+                zona = _zona_efetiva(step, zona, zonas_watts)
             mn, mx, unidade = _faixa(zona) if zona else (None, None, None)
+            # Os watts do atleta valem como escritos — no gráfico em watts (bike com
+            # medidor) e sempre que não houver outra faixa para mostrar.
+            if escritos and (zonas_watts or unidade is None):
+                mn, mx, unidade = escritos["min"], escritos["max"], "W"
             seg = {
                 "fase": fase,
                 "zona": zona,
@@ -713,6 +824,9 @@ def preview_estrutura(
                 "max": mx,
                 "unidade": unidade,
             }
+            if escritos:
+                # .zwo/ERG convertem isto direto, sem passar pela faixa da zona.
+                seg["watts_escritos"] = [escritos["min"], escritos["max"]]
             cadencia = _cadencia_do_step(step)
             if cadencia:
                 seg["cadencia"] = f"{int(cadencia[1])}–{int(cadencia[2])} rpm"

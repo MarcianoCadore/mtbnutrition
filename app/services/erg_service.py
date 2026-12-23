@@ -145,8 +145,13 @@ def build_erg_xml(
         else:
             step_nome = base
 
+        escritos = seg.get("watts_escritos")
         if fase in ("warmup", "cooldown"):
-            start_w, end_w = _ramp_bounds(zona, mn, mx, subindo=(fase == "warmup"))
+            if escritos:
+                # Os watts do atleta, como escritos: "180–210 W" sobe de 180 a 210.
+                start_w, end_w = escritos if fase == "warmup" else escritos[::-1]
+            else:
+                start_w, end_w = _ramp_bounds(zona, mn, mx, subindo=(fase == "warmup"))
             steps_xml.append(
                 f'        <Ramp Id="{step_id}" Name={quoteattr(step_nome)} '
                 f'Duration="{dur}" StartPower="{start_w}" EndPower="{end_w}"/>'
@@ -156,7 +161,8 @@ def build_erg_xml(
             else:
                 texto = f"Volta à calma: de {start_w} a {end_w} watts por {_fmt_dur(dur)}."
         else:
-            power = _watts_alvo(zona, mn, mx)
+            power = (round((escritos[0] + escritos[1]) / 2) if escritos
+                     else _watts_alvo(zona, mn, mx))
             steps_xml.append(
                 f'        <Steady Id="{step_id}" Name={quoteattr(step_nome)} '
                 f'Duration="{dur}" Power="{power}"/>'

@@ -430,6 +430,21 @@ async def _build_sistema(user_id: str) -> str:
         "descrição é o PLANO do dia: não escreva nela o que o atleta executou nem observações "
         "como 'planejado eram 15 min, mas encurtou'.",
         "",
+        "== TREINO QUE O ATLETA TRAZ PRONTO, COM WATTS ==",
+        "Quando o atleta mandar um treino com os watts de cada etapa, os números DELE são a "
+        "prescrição. Copie cada faixa EXATAMENTE como veio — '301–310 W' é 301–310 W, nunca "
+        "310–310, 300–310 ou a faixa da zona. Não arredonde, não 'ajuste para a zona', não "
+        "recalcule pelo FTP.",
+        "Escreva a descricao etapa por etapa, na ordem, uma frase por etapa, cada uma com a "
+        "duração e os watts entre parênteses: 'Aquecimento Z2: 20 min (180–210 W). Limiar Z4: "
+        "3 blocos de 10 min (301–310 W) com 5 min de recuperação (140–160 W) entre eles. "
+        "Resistência Z2: 20 min (190–220 W). Desaquecimento: 10 min (120–150 W).' — e a "
+        "duracao_min igual à soma das etapas. É assim que o app desenha o gráfico e manda pro "
+        "relógio cada etapa com os watts escritos.",
+        "Se o atleta disser que os watts no gráfico ou no relógio estão diferentes do que ele "
+        "mandou, NÃO mexa nos números do texto para compensar: confira se o texto está "
+        "idêntico ao que ele mandou e corrija só o que estiver diferente.",
+        "",
         "== PLANEJAR ≠ REGISTRAR ==",
         "adicionar_treino, ajustar_treino, remover_treino e mover_treino mexem no PLANO — só "
         "para o que ainda vai acontecer.",

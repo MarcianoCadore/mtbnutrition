@@ -410,3 +410,148 @@ def parse_continuo(descricao: str | None) -> dict | None:
         "zona_volta_calma": zona_volta_calma,
         "insercoes": insercoes,
     }
+
+
+# ── Treino escrito etapa por etapa, com os watts ─────────────────────────────
+#
+# Quando o atleta traz o treino pronto ("Aquecimento Z2 20 min 180–210 W /
+# Limiar Z4 10 min 301–310 W / Recuperação 5 min 140–160 W …"), os watts dele são
+# a prescrição — não a faixa da zona calculada do FTP. A Z4 do atleta (91–105% do
+# FTP) dava 288–333 W no relógio para um bloco pedido a 301–310 W.
+#
+# Aqui o texto vira a sequência literal da sessão: cada trecho com duração é uma
+# etapa, na ordem escrita, com os watts escritos. Só vale quando o texto É a sessão
+# inteira (soma das etapas = duração do dia) e traz watts — a descrição da IA
+# ("90 min em Z2 com 3×5 min de giro no meio") continua nos parsers acima.
+
+# "(301–310 W)", "180-210W", "301 a 310 W", "250 W". Mínimo de 2 dígitos: "10 W"
+# não é potência de pedal.
+_WATTS_FAIXA = re.compile(r"(\d{2,4})\s*(?:W\s*)?(?:[-–—]|\ba\b|\baté\b)\s*(\d{2,4})\s*W\b", re.IGNORECASE)
+_WATTS_UNICO = re.compile(r"(\d{2,4})\s*W\b", re.IGNORECASE)
+_DURACAO = re.compile(rf"\b({_NUM})\s*{_UNID}\b", re.IGNORECASE)
+_TOTAL = re.compile(r"\btotal\b", re.IGNORECASE)
+_ENTRE = re.compile(r"\bentre\b", re.IGNORECASE)
+_REC_PALAVRA_RE = re.compile(_REC_PALAVRA, re.IGNORECASE)
+# Etapa que não bate com a duração do dia por mais que isto não é a sessão
+# inteira — é uma descrição que cita só parte dela.
+_ETAPAS_TOLERANCIA_S = 120
+_ETAPA_MIN_S, _ETAPA_MAX_S = 10, 6 * 3600
+
+
+def _watts(trecho: str) -> tuple[int, int] | None:
+    """Faixa de watts escrita no trecho, exatamente como escrita."""
+    if m := _WATTS_FAIXA.search(trecho):
+        lo, hi = sorted((int(m.group(1)), int(m.group(2))))
+    elif m := _WATTS_UNICO.search(trecho):
+        lo = hi = int(m.group(1))
+    else:
+        return None
+    return (lo, hi) if 30 <= lo <= hi <= 2500 else None
+
+
+def _fase_da_etapa(trecho: str) -> str:
+    # "Desaquecimento" contém "aquecimento": a volta à calma é checada antes.
+    if re.search(_VOLTA_CALMA, trecho, re.IGNORECASE):
+        return "cooldown"
+    if re.search(_AQUECIMENTO, trecho, re.IGNORECASE):
+        return "warmup"
+    if _REC_PALAVRA_RE.search(trecho):
+        return "recovery"
+    return "interval"
+
+
+def _etapa(fase: str, duracao_s: int, trecho: str) -> dict:
+    return {"fase": fase, "duracao_s": duracao_s, "zona": _primeira_zona(trecho),
+            "watts": _watts(trecho), "cadencia": _cadencia(trecho)}
+
+
+def _serie_da_frase(frase: str) -> dict | None:
+    """'3 blocos de 10 min (301–310 W) com 5 min de recuperação (140–160 W) entre
+    eles' → série com o esforço e a recuperação, cada um com os seus watts.
+    None se a frase não é exatamente isso."""
+    for padrao in _SERIE_RES:
+        m = padrao.search(frase)
+        if not m:
+            continue
+        n = _contagem(m.group("n"))
+        esforco_s = _segundos(m.group("dur"), m.group("unid"))
+        resto = frase[m.end():]
+        corte = _REC_PALAVRA_RE.search(resto)
+        if not corte:
+            return None
+        # A recuperação é a ÚNICA outra duração da frase; o que vem antes dela é
+        # a qualificação do bloco (watts, cadência), o que vem depois é dela.
+        duracoes = list(_DURACAO.finditer(resto))
+        if len(duracoes) != 1 or _DURACAO.search(frase[:m.start()]):
+            return None
+        d = duracoes[0]
+        recuperacao_s = _segundos(d.group(1), d.group("unid"))
+        esforco_txt = frase[:m.start()] + resto[:min(corte.start(), d.start())]
+        rec_txt = resto[min(corte.start(), d.start()):]
+        if not (1 <= n <= _SERIES_MAX and _ESFORCO_MIN_S <= esforco_s <= _ESFORCO_MAX_S
+                and _RECUP_MIN_S <= recuperacao_s <= _RECUP_MAX_S):
+            return None
+        return {
+            "fase": "serie",
+            "series": n,
+            # "com 5 min de recuperação entre eles": a pausa fica ENTRE os blocos —
+            # depois do último já vem a etapa seguinte.
+            "so_entre": bool(_ENTRE.search(rec_txt)),
+            "esforco": _etapa("interval", esforco_s, esforco_txt),
+            "recuperacao": _etapa("recovery", recuperacao_s, rec_txt),
+        }
+    return None
+
+
+def _duracao_etapa(e: dict) -> int:
+    if e["fase"] != "serie":
+        return e["duracao_s"]
+    n_rec = e["series"] - 1 if e["so_entre"] else e["series"]
+    return e["series"] * e["esforco"]["duracao_s"] + n_rec * e["recuperacao"]["duracao_s"]
+
+
+def parse_etapas(descricao: str | None, duracao_min: int | None = None) -> list[dict] | None:
+    """Sequência literal de etapas do treino, com os watts escritos pelo atleta.
+
+    Cada item é uma etapa ({fase, duracao_s, zona, watts, cadencia}; `zona`/`watts`
+    None quando o texto não diz) ou uma série ({fase: "serie", series, so_entre,
+    esforco, recuperacao}). None quando o texto não é a sessão inteira em
+    etapas com watts — aí valem parse_prescricao/parse_continuo.
+    """
+    if not descricao or not descricao.strip():
+        return None
+    texto = _FIM_DA_PRESCRICAO.split(descricao)[0]
+    etapas: list[dict] = []
+    for frase in _frases(texto):
+        if _TOTAL.search(frase):
+            continue
+        duracoes = list(_DURACAO.finditer(frase))
+        if not duracoes:
+            # Cabeçalho ("Etapa Duração Potência") ou observação. Watts soltos sem
+            # duração são um alvo que não dá para pôr no tempo: não é sequência.
+            if _watts(frase):
+                return None
+            continue
+        if any(p.search(frase) for p in _SERIE_RES):
+            serie = _serie_da_frase(frase)
+            if not serie:
+                return None
+            etapas.append(serie)
+            continue
+        if len(duracoes) != 1:
+            return None
+        segundos = _segundos(duracoes[0].group(1), duracoes[0].group("unid"))
+        if not (_ETAPA_MIN_S <= segundos <= _ETAPA_MAX_S):
+            return None
+        etapas.append(_etapa(_fase_da_etapa(frase), segundos, frase))
+
+    if len(etapas) < 2:
+        return None
+    watts = [e["watts"] for e in etapas if e["fase"] != "serie"]
+    watts += [e[k]["watts"] for e in etapas if e["fase"] == "serie" for k in ("esforco", "recuperacao")]
+    if not any(watts):
+        return None
+    total_s = sum(_duracao_etapa(e) for e in etapas)
+    if duracao_min and abs(total_s - int(duracao_min) * 60) > _ETAPAS_TOLERANCIA_S:
+        return None
+    return etapas
